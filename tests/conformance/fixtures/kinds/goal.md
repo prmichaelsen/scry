@@ -4,6 +4,6 @@ kind: goal
 summary: >
   Conformance fixture exercising kind=goal (scry-spec v1.2.0 FR8).
   Also: goal, conformance, fixture.
-status: active
+status: draft
 weight: 0.1
 @scry.entry.end -->

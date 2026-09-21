@@ -4,6 +4,25 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-09-21
+
+### Changed
+
+- **Bump scry-parse to `>=1.2.2`** to pull in the widened
+  INV-GOAL-COMPLETION enforcement (scry-spec v1.2.1): goal markers may
+  now only store `{draft, abandoned}` — `active`, `active-blocked`, and
+  `met` are rejected at validate time.
+
+- **Conformance fixture `goal.conformance-kind~deadf43e` updated from
+  `status: active` to `status: draft`.** With scry-parse 1.2.2 the
+  previous `status: active` in this fixture would produce
+  `valid=False + INV-GOAL-COMPLETION`, making it a negative fixture.
+  Changing to `status: draft` keeps it a valid positive example of
+  `kind=goal` authoring. (QA-SCRY-CR-1, reported by idealist.)
+
+  No scry-mcp code changes — all enforcement is in scry-parse.
+  189/189 tests pass.
+
 ## [0.21.1] - 2026-09-21
 
 ### Changed
