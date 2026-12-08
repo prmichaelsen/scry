@@ -4,6 +4,21 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-12-08
+
+### Fixed
+
+- **Background startup — migrations and watcher no longer block
+  `mcp.run()`.** Under burst wake load, `run_migrations()` holds a
+  30-second SQLite exclusive lock (DDL `executescript`) that raced
+  with Claude Code's 30-second MCP connect timeout, causing "scry:
+  failed" on startup for 20–30% of wakes. `run_migrations()` and
+  `ScryWatcher.start()` now run in a background daemon thread so the
+  MCP handshake succeeds immediately. For already-healthy DBs the
+  background work completes in milliseconds; for fresh installs or
+  contended DBs the MCP server stays reachable instead of timing
+  out. 189/189 tests pass.
+
 ## [0.21.1] - 2026-09-21
 
 ### Changed

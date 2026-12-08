@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import threading
 
 from mcp.server.fastmcp import FastMCP
 
@@ -101,10 +102,28 @@ def run_server() -> None:
     # the server is pointed at a project that never ran `scry init`.
     _ensure_scry_gitignore(get_scry_dir())
 
-    run_migrations()
+    # Run migrations and start the watcher in a background thread so
+    # mcp.run() can accept connections immediately.  Under burst wake
+    # load, run_migrations() can hold a 30-second SQLite exclusive lock
+    # (executescript DDL) that exactly matches Claude Code's MCP connect
+    # timeout, causing "scry: failed" on startup.  Moving the work off
+    # the main thread lets the MCP handshake succeed while the DB
+    # initialises.  For already-healthy DBs the background work
+    # completes in milliseconds; for fresh installs or contended DBs the
+    # MCP server stays reachable instead of timing out.
+    _project_root = get_project_root()
+    _db_path = get_db_path()
 
-    watcher = ScryWatcher(get_project_root(), get_db_path())
-    watcher.start()
-    atexit.register(watcher.stop)
+    def _startup_work() -> None:
+        try:
+            run_migrations()
+            watcher = ScryWatcher(_project_root, _db_path)
+            watcher.start()
+            atexit.register(watcher.stop)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    threading.Thread(target=_startup_work, daemon=True, name="scry-startup").start()
 
     mcp.run()
