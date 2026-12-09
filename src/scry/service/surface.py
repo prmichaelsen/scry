@@ -39,6 +39,15 @@ _FILE_EXCLUDED_PATH_SEGMENTS = frozenset({
     # Ephemeral wake artifacts (system prompts, wakes/) change every session
     # and balloon scry__file without any search value.
     "agent/runtime/wakes",
+    # Wake reports: append-only, structured, searched by marker not body FTS.
+    # 15,410 files / 38.9 MB on the reflection project. No body-FTS recall value.
+    "agent/reports",
+    # Track communication files: inbox messages, followups, .consumed archives.
+    # Searched by marker; body FTS adds ~4 MB with no recall value.
+    "inbox",
+    "followup",
+    ".consumed",
+    ".completed",
 })
 
 _FILE_EXCLUDED_FILENAMES = frozenset({
