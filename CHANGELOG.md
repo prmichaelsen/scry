@@ -4,6 +4,41 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.5] - 2026-12-09
+
+### Added
+
+- **Atomic swap-file surface rebuild (`--rebuild` / `rebuild=True`).** A
+  new mode for `surface()` builds the replacement DB at `project.db.new`,
+  checkpoints the WAL, removes WAL/SHM sidecars, then atomically swaps it
+  into place with `os.replace()`. The live `project.db` is never locked
+  during the build — the MCP server and watcher continue operating
+  unimpeded. `server.py` gains a `_rebuild_flag_watcher()` background
+  thread that polls `project.db.rebuild_flag` every 2 s and logs when a
+  swap is detected. 198/198 tests pass.
+
+## [0.21.4] - 2026-12-09
+
+### Changed
+
+- **Mtime skip in `surface()` — unchanged files no longer incur a read,
+  parse, or DB write.** `os.stat().st_mtime` is compared against
+  `scry__file.last_modified` before any I/O; files whose mtime is
+  unchanged are skipped entirely. Bug fixed: `last_modified` is stored as
+  `TEXT` (SQLite affinity), so raw `float` precision was silently truncated
+  on round-trip; mtime is now stored as `str(mtime)` to preserve full
+  precision. 193/193 tests pass.
+
+## [0.21.3] - 2026-12-09
+
+### Changed
+
+- **Exclude runtime paths from body FTS indexing.** `agent/reports`,
+  `inbox`, `followup`, `.consumed`, and `.completed` path segments are
+  added to `_FILE_EXCLUDED_PATH_SEGMENTS`. Removes approximately 43 MB
+  (~18%) of `scry__file` storage and ~15 000 write transactions per
+  `surface()` call on a live reflection checkout. 189/189 tests pass.
+
 ## [0.21.2] - 2026-12-08
 
 ### Fixed
