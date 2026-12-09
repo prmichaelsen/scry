@@ -1,8 +1,12 @@
 """scry_surface tests (FR20-FR22, optional-fields, schema-rewrite)."""
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
+import pytest
+
+from scry.service.migration import run_migrations
 from scry.service.surface import handle_file_deletion, reindex_file, surface
 
 
@@ -744,3 +748,141 @@ def test_surface_mtime_skip_does_not_flag_file_as_missing(conn, project_tree):
     assert out["files_skipped"] == 1
     flagged_paths = [x["path"] for x in out["flagged_missing"]]
     assert "agent/tasks/ex.md" not in flagged_paths
+
+
+# ---------------------------------------------------------------------------
+# Option B — swap-file surface rebuild (v0.21.5)
+# ---------------------------------------------------------------------------
+
+def _make_conn(db_path: Path) -> sqlite3.Connection:
+    """Open a fresh migrated connection at db_path."""
+    c = sqlite3.connect(str(db_path))
+    c.row_factory = sqlite3.Row
+    run_migrations(conn=c)
+    return c
+
+
+def test_rebuild_writes_to_new_not_to_live_conn(tmp_path, project_tree):
+    """surface(rebuild=True) writes data to project.db.new, not to the passed conn.
+
+    Verifies AC1: during the build the live project.db is not modified.
+    After the swap, project.db has the indexed data via a fresh connection.
+    """
+    db_path = tmp_path / "project.db"
+    live_conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    try:
+        # Pass a conn whose DB is at db_path; rebuild=True should build in
+        # project.db.new and then replace project.db.
+        out = surface(
+            live_conn,
+            project_root=project_tree,
+            rebuild=True,
+            _rebuild_db_path=db_path,
+        )
+    finally:
+        live_conn.close()
+
+    assert out["rebuild"] is True
+    assert out["files_scanned"] >= 1
+
+    # project.db now contains the new data (verify via a fresh connection).
+    fresh = sqlite3.connect(str(db_path))
+    fresh.row_factory = sqlite3.Row
+    rows = fresh.execute("SELECT id FROM scry__doc WHERE id = 'task.example~12345678'").fetchall()
+    fresh.close()
+    assert len(rows) == 1, "project.db must contain the indexed doc after swap"
+
+
+def test_rebuild_project_db_new_absent_after_swap(tmp_path, project_tree):
+    """After surface(rebuild=True) completes, project.db.new must not exist (AC2)."""
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    try:
+        surface(
+            conn,
+            project_root=project_tree,
+            rebuild=True,
+            _rebuild_db_path=db_path,
+        )
+    finally:
+        conn.close()
+
+    new_db = tmp_path / "project.db.new"
+    assert not new_db.exists(), "project.db.new must be absent after the atomic swap"
+
+
+def test_rebuild_flag_written_post_rename(tmp_path, project_tree):
+    """surface(rebuild=True) writes project.db.rebuild_flag after the rename (AC3)."""
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    try:
+        surface(
+            conn,
+            project_root=project_tree,
+            rebuild=True,
+            _rebuild_db_path=db_path,
+        )
+    finally:
+        conn.close()
+
+    flag = tmp_path / "project.db.rebuild_flag"
+    assert flag.exists(), "project.db.rebuild_flag must be written after the swap"
+
+
+def test_rebuild_server_detects_flag(tmp_path):
+    """The _rebuild_flag_watcher helper detects and clears project.db.rebuild_flag (AC4).
+
+    Tests the detection+clear logic without spinning up the full MCP server.
+    """
+    from scry.server import _rebuild_flag_watcher
+    import threading
+
+    db_path = tmp_path / "project.db"
+    flag = tmp_path / "project.db.rebuild_flag"
+    flag.touch()
+    assert flag.exists()
+
+    # Run one watcher iteration by calling it in a background thread and
+    # giving it enough time to complete two poll cycles (2 s poll interval).
+    t = threading.Thread(target=_rebuild_flag_watcher, args=(db_path,), daemon=True)
+    t.start()
+    # Allow up to 6 s for two poll cycles; flag should be gone well before that.
+    import time
+    deadline = time.monotonic() + 6.0
+    while flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    assert not flag.exists(), "rebuild flag must be cleared by _rebuild_flag_watcher"
+
+
+def test_rebuild_force_true_bypasses_mtime_skip(tmp_path, project_tree):
+    """surface(rebuild=True, force=True) rebuilds in isolation AND bypasses mtime skip (AC6)."""
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    f = project_tree / "agent" / "tasks" / "ex.md"
+    _write(f, DOC_BLOCK)
+    # First normal surface to populate mtimes.
+    out1 = surface(conn, project_root=project_tree)
+    assert out1["files_skipped"] == 0
+
+    # rebuild=True, force=True: should re-index every file (files_skipped == 0)
+    # and produce a swapped project.db.
+    try:
+        out2 = surface(
+            conn,
+            project_root=project_tree,
+            rebuild=True,
+            force=True,
+            _rebuild_db_path=db_path,
+        )
+    finally:
+        conn.close()
+
+    assert out2["rebuild"] is True
+    assert out2["force"] is True
+    assert out2["files_skipped"] == 0, "force=True must bypass mtime skip in rebuild mode"
+    flag = tmp_path / "project.db.rebuild_flag"
+    assert flag.exists(), "flag must be written after rebuild+force swap"

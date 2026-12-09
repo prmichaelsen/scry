@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import atexit
+import sys
 import threading
+import time
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
@@ -10,6 +13,31 @@ from scry.config import MarkerMode, get_db_path, get_marker_mode, get_project_ro
 from scry.service.migration import run_migrations
 from scry.service.watcher import ScryWatcher
 from scry.tools import register_tools
+
+
+def _rebuild_flag_watcher(db_path: Path) -> None:
+    """Poll project.db.rebuild_flag every 2 s and clear it when found.
+
+    When surface(rebuild=True) completes, it atomically swaps project.db.new
+    into place and writes this flag. The MCP tools already open a fresh
+    connection per call (via get_db()), so the new DB is used automatically on
+    the next tool invocation. This watcher clears the flag and logs the event
+    so the swap is auditable in the server stderr stream.
+    """
+    flag_path = db_path.parent / (db_path.name + ".rebuild_flag")
+    while True:
+        time.sleep(2)
+        try:
+            if flag_path.exists():
+                flag_path.unlink()
+                print(
+                    "[scry server] rebuild flag detected — project.db swapped; "
+                    "connections will use the new DB on next tool call.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except OSError:
+            pass
 
 
 _D3_INLINE = """\
@@ -120,6 +148,14 @@ def run_server() -> None:
             watcher = ScryWatcher(_project_root, _db_path)
             watcher.start()
             atexit.register(watcher.stop)
+            # Start the rebuild-flag watcher: detects when surface(rebuild=True)
+            # has swapped in a new DB, clears the flag, and logs the event.
+            threading.Thread(
+                target=_rebuild_flag_watcher,
+                args=(_db_path,),
+                daemon=True,
+                name="scry-rebuild-watcher",
+            ).start()
         except Exception:
             import traceback
             traceback.print_exc()

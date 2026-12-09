@@ -641,11 +641,14 @@ def surface(
     project_root: Path | None = None,
     force: bool = False,
     path: str | None = None,
+    rebuild: bool = False,
+    _rebuild_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Walk the project (or a scoped path), reindex files, then flag/cleanup missing rows.
 
     Args:
-        conn: Open SQLite connection.
+        conn: Open SQLite connection (live DB). Used as the mtime-cache source
+              so Option A mtime-skip is preserved even in rebuild mode.
         project_root: Project root override (defaults to config value).
         force: If True, (a) hard-deletes records whose files no longer exist
                and (b) bypasses the mtime skip — every file is re-indexed
@@ -656,6 +659,17 @@ def surface(
               <file> → re-index exactly that one file.
               <dir>  → re-index every file under that directory, recursively.
               Raises ValueError if path does not exist on disk.
+        rebuild: When True, build the new DB in a separate ``project.db.new``
+                 file (same directory as ``project.db``), then atomically rename
+                 it into place. The live ``project.db`` is never locked during
+                 the build — the MCP server and watcher continue operating
+                 normally. After the rename, a ``project.db.rebuild_flag``
+                 sidecar is written so server.py can detect the swap. When
+                 False (default), all writes go directly to ``conn``.
+                 ``rebuild=True`` and ``force=True`` are composable: build in
+                 isolation AND bypass mtime skip.
+        _rebuild_db_path: Override the DB path used to place ``project.db.new``.
+                          For tests only; production always uses ``get_db_path()``.
     """
     root = project_root or get_project_root()
 
@@ -668,174 +682,244 @@ def surface(
             raise ValueError(f"path does not exist: {path!r}")
         scope_is_file = abs_scope.is_file()
 
-    visited_paths: set[str] = set()
-    counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
+    # --- Rebuild mode setup ---
+    # _wconn is the write target throughout; defaults to conn so the non-rebuild
+    # path is completely unchanged. In rebuild mode _wconn is a fresh connection
+    # to project.db.new while conn is used only as a read source for the mtime
+    # cache (preserving Option A skip on the new DB).
+    _wconn: sqlite3.Connection = conn
+    _new_db_path: Path | None = None
+    _flag_path: Path | None = None
+    _db_path: Path | None = None
 
-    if path is None:
-        # Full walk: warnings are derived state — wipe and rebuild from scratch.
-        conn.execute("DELETE FROM scry__warning")
-        files_iter: Iterable[Path] = _walk_project(root)
-    elif scope_is_file:
-        # Single file: _record_warnings in reindex_file handles per-file cleanup.
-        files_iter = [abs_scope]  # type: ignore[assignment]
-    else:
-        # Directory subtree.
-        assert abs_scope is not None
-        files_iter = _walk_project(abs_scope)
+    if rebuild:
+        from scry.config import get_db_path as _get_db_path
+        from scry.service.migration import run_migrations as _run_migrations
 
-    # Load mtime cache from scry__file before the loop so each file needs at
-    # most one stat() call rather than a DB round-trip.  Only populated when
-    # not forcing a full rebuild — force=True means re-index everything.
-    mtime_cache: dict[str, float] = {}
-    if not force:
-        try:
-            rows = conn.execute(
-                "SELECT path, last_modified FROM scry__file"
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        for r in rows:
-            try:
-                mtime_cache[r["path"]] = float(r["last_modified"])
-            except (TypeError, ValueError):
-                # Stored as a date string from an older version — not a valid
-                # float mtime.  Treat as "not known"; file will be re-indexed
-                # and the mtime stored as a float on this run.
-                pass
+        _db_path = _rebuild_db_path if _rebuild_db_path is not None else _get_db_path()
+        _new_db_path = _db_path.parent / (_db_path.name + ".new")
+        _flag_path = _db_path.parent / (_db_path.name + ".rebuild_flag")
+        # Clean up any stale partial build from a prior failed run.
+        if _new_db_path.exists():
+            _new_db_path.unlink()
+        _new_db_path.parent.mkdir(parents=True, exist_ok=True)
+        _wconn = sqlite3.connect(str(_new_db_path), timeout=30)
+        _wconn.execute("PRAGMA journal_mode = WAL")
+        _wconn.execute("PRAGMA busy_timeout = 30000")
+        _wconn.row_factory = sqlite3.Row
+        _run_migrations(conn=_wconn)
 
-    for fp in files_iter:
-        rel = str(fp.relative_to(root))
-        visited_paths.add(rel)
-        counts["files_scanned"] += 1
+    _rebuild_ok = False
+    try:
+        visited_paths: set[str] = set()
+        counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
-        # Mtime skip: if the file's mtime matches the value stored from the last
-        # surface, skip the read + parse + write entirely.  Bypassed when
-        # force=True so explicit full rebuilds always re-index every file.
-        try:
-            current_mtime = os.stat(fp).st_mtime
-        except OSError:
-            current_mtime = None
-
-        if (
-            not force
-            and current_mtime is not None
-            and mtime_cache.get(rel) == current_mtime
-        ):
-            counts["files_skipped"] += 1
-            continue
-
-        parsed = reindex_file(conn, fp, root)
-        counts["markers_indexed"] += (
-            len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
-        )
-
-        # Persist float mtime so the NEXT surface() can skip this file when
-        # unchanged.  UPDATE is a no-op for paths not in scry__file (excluded
-        # files); those never get a mtime row, so they're re-parsed each run.
-        # Store as str(mtime) — the last_modified column has TEXT affinity;
-        # passing a raw Python float lets SQLite convert it to text with
-        # reduced precision, breaking the equality check on the next run.
-        # str() uses Python's full round-trip repr, so float(str(x)) == x.
-        if current_mtime is not None:
-            conn.execute(
-                "UPDATE scry__file SET last_modified = ? WHERE path = ?",
-                (str(current_mtime), rel),
-            )
-
-    # Flag any DB record whose current_path is not on disk.
-    # When path is set, only consider docs within the scope.
-    flagged = []
-    if path is None:
-        candidate_rows = conn.execute(
-            "SELECT id, current_path FROM scry__doc WHERE current_path IS NOT NULL"
-        ).fetchall()
-    elif scope_is_file:
-        candidate_rows = conn.execute(
-            "SELECT id, current_path FROM scry__doc WHERE current_path = ?",
-            (path,),
-        ).fetchall()
-    else:
-        # Directory: match exact path (unlikely) or anything under it.
-        candidate_rows = conn.execute(
-            "SELECT id, current_path FROM scry__doc "
-            "WHERE current_path = ? OR current_path LIKE ?",
-            (path, path + "/%"),
-        ).fetchall()
-
-    for r in candidate_rows:
-        cp = r["current_path"]
-        if cp and cp not in visited_paths:
-            conn.execute(
-                "UPDATE scry__doc SET missing_since = COALESCE(missing_since, ?) WHERE id = ?",
-                (_now(), r["id"]),
-            )
-            flagged.append({"table": "scry__doc", "id": r["id"], "path": cp})
-
-    deleted: list[dict[str, Any]] = []
-    if force:
         if path is None:
-            force_rows = conn.execute(
-                "SELECT id FROM scry__doc WHERE missing_since IS NOT NULL"
+            # Full walk: warnings are derived state — wipe and rebuild from scratch.
+            _wconn.execute("DELETE FROM scry__warning")
+            files_iter: Iterable[Path] = _walk_project(root)
+        elif scope_is_file:
+            # Single file: _record_warnings in reindex_file handles per-file cleanup.
+            files_iter = [abs_scope]  # type: ignore[assignment]
+        else:
+            # Directory subtree.
+            assert abs_scope is not None
+            files_iter = _walk_project(abs_scope)
+
+        # Load mtime cache from conn (the live DB) so Option A mtime-skip is
+        # preserved. In rebuild mode conn is the live DB; in non-rebuild mode it
+        # is also the write target — the mtime source is always correct.
+        mtime_cache: dict[str, float] = {}
+        if not force:
+            try:
+                rows = conn.execute(
+                    "SELECT path, last_modified FROM scry__file"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            for r in rows:
+                try:
+                    mtime_cache[r["path"]] = float(r["last_modified"])
+                except (TypeError, ValueError):
+                    # Stored as a date string from an older version — not a valid
+                    # float mtime.  Treat as "not known"; file will be re-indexed
+                    # and the mtime stored as a float on this run.
+                    pass
+
+        for fp in files_iter:
+            rel = str(fp.relative_to(root))
+            visited_paths.add(rel)
+            counts["files_scanned"] += 1
+
+            # Mtime skip: if the file's mtime matches the value stored from the last
+            # surface, skip the read + parse + write entirely.  Bypassed when
+            # force=True so explicit full rebuilds always re-index every file.
+            try:
+                current_mtime = os.stat(fp).st_mtime
+            except OSError:
+                current_mtime = None
+
+            if (
+                not force
+                and current_mtime is not None
+                and mtime_cache.get(rel) == current_mtime
+            ):
+                counts["files_skipped"] += 1
+                continue
+
+            parsed = reindex_file(_wconn, fp, root)
+            counts["markers_indexed"] += (
+                len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
+            )
+
+            # Persist float mtime so the NEXT surface() can skip this file when
+            # unchanged.  UPDATE is a no-op for paths not in scry__file (excluded
+            # files); those never get a mtime row, so they're re-parsed each run.
+            # Store as str(mtime) — the last_modified column has TEXT affinity;
+            # passing a raw Python float lets SQLite convert it to text with
+            # reduced precision, breaking the equality check on the next run.
+            # str() uses Python's full round-trip repr, so float(str(x)) == x.
+            if current_mtime is not None:
+                _wconn.execute(
+                    "UPDATE scry__file SET last_modified = ? WHERE path = ?",
+                    (str(current_mtime), rel),
+                )
+
+        # Flag any DB record whose current_path is not on disk.
+        # When path is set, only consider docs within the scope.
+        flagged = []
+        if path is None:
+            candidate_rows = _wconn.execute(
+                "SELECT id, current_path FROM scry__doc WHERE current_path IS NOT NULL"
             ).fetchall()
         elif scope_is_file:
-            force_rows = conn.execute(
-                "SELECT id FROM scry__doc WHERE missing_since IS NOT NULL AND current_path = ?",
+            candidate_rows = _wconn.execute(
+                "SELECT id, current_path FROM scry__doc WHERE current_path = ?",
                 (path,),
             ).fetchall()
         else:
-            force_rows = conn.execute(
-                "SELECT id FROM scry__doc "
-                "WHERE missing_since IS NOT NULL AND (current_path = ? OR current_path LIKE ?)",
-                (path, path + "/%"),
-            ).fetchall()
-        for r in force_rows:
-            conn.execute("DELETE FROM scry__doc WHERE id = ?", (r["id"],))
-            deleted.append({"table": "scry__doc", "id": r["id"]})
-
-    # Prune orphaned file-body rows whose source file is gone from disk.
-    # Gated on force, mirroring doc hard-deletion. Done independently of the
-    # doc layer so it also fixes marker-off mode, where there are no docs to
-    # reconcile. The content-backed scry__file_fts is pruned automatically by
-    # the DELETE trigger.
-    body_pruned = 0
-    if force:
-        if path is None:
-            body_rows = conn.execute("SELECT path FROM scry__file").fetchall()
-        elif scope_is_file:
-            body_rows = conn.execute(
-                "SELECT path FROM scry__file WHERE path = ?", (path,)
-            ).fetchall()
-        else:
-            body_rows = conn.execute(
-                "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
+            # Directory: match exact path (unlikely) or anything under it.
+            candidate_rows = _wconn.execute(
+                "SELECT id, current_path FROM scry__doc "
+                "WHERE current_path = ? OR current_path LIKE ?",
                 (path, path + "/%"),
             ).fetchall()
 
-        for r in body_rows:
-            if r["path"] not in visited_paths:
-                conn.execute("DELETE FROM scry__file WHERE path = ?", (r["path"],))
-                body_pruned += 1
+        for r in candidate_rows:
+            cp = r["current_path"]
+            if cp and cp not in visited_paths:
+                _wconn.execute(
+                    "UPDATE scry__doc SET missing_since = COALESCE(missing_since, ?) WHERE id = ?",
+                    (_now(), r["id"]),
+                )
+                flagged.append({"table": "scry__doc", "id": r["id"], "path": cp})
 
-    conn.commit()
+        deleted: list[dict[str, Any]] = []
+        if force:
+            if path is None:
+                force_rows = _wconn.execute(
+                    "SELECT id FROM scry__doc WHERE missing_since IS NOT NULL"
+                ).fetchall()
+            elif scope_is_file:
+                force_rows = _wconn.execute(
+                    "SELECT id FROM scry__doc WHERE missing_since IS NOT NULL AND current_path = ?",
+                    (path,),
+                ).fetchall()
+            else:
+                force_rows = _wconn.execute(
+                    "SELECT id FROM scry__doc "
+                    "WHERE missing_since IS NOT NULL AND (current_path = ? OR current_path LIKE ?)",
+                    (path, path + "/%"),
+                ).fetchall()
+            for r in force_rows:
+                _wconn.execute("DELETE FROM scry__doc WHERE id = ?", (r["id"],))
+                deleted.append({"table": "scry__doc", "id": r["id"]})
 
-    warnings = conn.execute(
-        "SELECT kind, COUNT(*) AS n FROM scry__warning GROUP BY kind"
-    ).fetchall()
-    warning_counts = {r["kind"]: r["n"] for r in warnings}
-    sample = [
-        dict(r) for r in conn.execute(
-            "SELECT kind, marker_id, file_path, message FROM scry__warning LIMIT 10"
+        # Prune orphaned file-body rows whose source file is gone from disk.
+        # Gated on force, mirroring doc hard-deletion. Done independently of the
+        # doc layer so it also fixes marker-off mode, where there are no docs to
+        # reconcile. The content-backed scry__file_fts is pruned automatically by
+        # the DELETE trigger.
+        body_pruned = 0
+        if force:
+            if path is None:
+                body_rows = _wconn.execute("SELECT path FROM scry__file").fetchall()
+            elif scope_is_file:
+                body_rows = _wconn.execute(
+                    "SELECT path FROM scry__file WHERE path = ?", (path,)
+                ).fetchall()
+            else:
+                body_rows = _wconn.execute(
+                    "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
+                    (path, path + "/%"),
+                ).fetchall()
+
+            for r in body_rows:
+                if r["path"] not in visited_paths:
+                    _wconn.execute("DELETE FROM scry__file WHERE path = ?", (r["path"],))
+                    body_pruned += 1
+
+        _wconn.commit()
+
+        warnings = _wconn.execute(
+            "SELECT kind, COUNT(*) AS n FROM scry__warning GROUP BY kind"
         ).fetchall()
-    ]
+        warning_counts = {r["kind"]: r["n"] for r in warnings}
+        sample = [
+            dict(r) for r in _wconn.execute(
+                "SELECT kind, marker_id, file_path, message FROM scry__warning LIMIT 10"
+            ).fetchall()
+        ]
 
-    return {
-        "scope": path,
-        "files_scanned": counts["files_scanned"],
-        "files_skipped": counts["files_skipped"],
-        "markers_indexed": counts["markers_indexed"],
-        "flagged_missing": flagged,
-        "force_deleted": deleted,
-        "body_pruned": body_pruned,
-        "warnings": {"counts": warning_counts, "sample": sample, "hint": "query scry__warning for the full list"},
-        "force": force,
-    }
+        _rebuild_ok = True
+        return {
+            "scope": path,
+            "files_scanned": counts["files_scanned"],
+            "files_skipped": counts["files_skipped"],
+            "markers_indexed": counts["markers_indexed"],
+            "flagged_missing": flagged,
+            "force_deleted": deleted,
+            "body_pruned": body_pruned,
+            "warnings": {"counts": warning_counts, "sample": sample, "hint": "query scry__warning for the full list"},
+            "force": force,
+            "rebuild": rebuild,
+        }
+    finally:
+        # Rebuild mode cleanup: checkpoint, close _wconn, then atomically swap.
+        # Only swaps when the build completed cleanly (_rebuild_ok=True).
+        if rebuild and _wconn is not conn:
+            assert _new_db_path is not None
+            assert _flag_path is not None
+            assert _db_path is not None
+            # Checkpoint: merge WAL into project.db.new so it is a complete,
+            # self-contained file before the rename.
+            try:
+                _wconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            _wconn.close()
+            # Remove any WAL/SHM sidecars of project.db.new.
+            for sidecar in (
+                _new_db_path.parent / (_new_db_path.name + "-wal"),
+                _new_db_path.parent / (_new_db_path.name + "-shm"),
+            ):
+                if sidecar.exists():
+                    try:
+                        sidecar.unlink()
+                    except OSError:
+                        pass
+            if _rebuild_ok and _new_db_path.exists():
+                # Atomic swap: project.db.new → project.db.
+                os.replace(str(_new_db_path), str(_db_path))
+                # Signal the MCP server that the DB was replaced.
+                try:
+                    _flag_path.touch()
+                except OSError:
+                    pass
+            else:
+                # Build failed or incomplete — clean up the partial file.
+                if _new_db_path.exists():
+                    try:
+                        _new_db_path.unlink()
+                    except OSError:
+                        pass

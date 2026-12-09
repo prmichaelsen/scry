@@ -102,7 +102,12 @@ def _cmd_surface(args: argparse.Namespace) -> int:
     conn = get_db()
     try:
         run_migrations(conn=conn)
-        result = surface(conn, project_root=root, force=args.force)
+        result = surface(
+            conn,
+            project_root=root,
+            force=args.force,
+            rebuild=args.rebuild,
+        )
     finally:
         conn.close()
     print(json.dumps(result, indent=2, default=str))
@@ -140,6 +145,15 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Hard-delete records whose source file is gone AND bypass the "
             "mtime skip so every file is re-indexed from scratch."
+        ),
+    )
+    p_surface.add_argument(
+        "--rebuild", "-R",
+        action="store_true",
+        help=(
+            "Build the new DB in project.db.new, then atomically swap it in. "
+            "Safe to run alongside a live MCP server — project.db is never "
+            "locked during the build. Combinable with --force."
         ),
     )
 
