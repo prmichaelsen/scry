@@ -18,11 +18,24 @@ async def scry_sql(query: str) -> str:
                          columns: id, kind, status, weight, summary, rationale, applies,
                                   current_path, ephemeral, missing_since, content_hash,
                                   extras (JSON1; NULL when absent), created_at, updated_at
+                         IMPORTANT: NO "tags" column. NO "seeded_questions" column.
+                         Tags live in scry__doc_tag; seeded questions in
+                         scry__doc_seeded_question. See join examples below.
                          extras: single-depth scalar map per scry-spec FR4.B (v1.1.0+).
                          Query with JSON1, e.g.
                            SELECT id, json_extract(extras, '$.cost_usd') AS cost
                            FROM scry__doc WHERE kind = 'deliverable' ORDER BY cost DESC
       scry__doc_tag    — tags as a join table: doc_id, tag
+                         Filter by tag:
+                           SELECT d.id, d.summary
+                           FROM scry__doc d
+                           JOIN scry__doc_tag t ON t.doc_id = d.id
+                           WHERE t.tag = 'topic:auth'
+                         List a doc's tags (group_concat):
+                           SELECT d.id, group_concat(t.tag, ', ') AS tags
+                           FROM scry__doc d
+                           JOIN scry__doc_tag t ON t.doc_id = d.id
+                           GROUP BY d.id
       scry__doc_seeded_question — seeded questions: doc_id, ordinal, question
       scry__anchor     — named code location bookmarks: id, doc_id, description,
                          content_hash, created_at, updated_at
@@ -37,6 +50,14 @@ async def scry_sql(query: str) -> str:
       scry__warning    — lint-style warnings: id, kind, marker_kind, marker_id, file_path,
                          message, detected_at (kinds: misplaced_doc, depends_on_cycle)
       scry__doc_fts    — full-text search over docs (id, summary, rationale, applies, current_path)
+                         FTS example (join back to get full row):
+                           SELECT d.id, d.summary
+                           FROM scry__doc d
+                           JOIN scry__doc_fts f ON f.id = d.id
+                           WHERE scry__doc_fts MATCH 'auth login'
+                         Or use LIKE on scry__doc columns for simpler substring search:
+                           SELECT id, summary FROM scry__doc
+                           WHERE summary LIKE '%auth%' ORDER BY weight DESC
       scry__doc_tag_fts — full-text search over tags (tag, doc_id UNINDEXED)
       scry__doc_seeded_question_fts — full-text search over seeded questions (question, doc_id UNINDEXED)
       scry__anchor_fts — full-text search over anchors (id, description)

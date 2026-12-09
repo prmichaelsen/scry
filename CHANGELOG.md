@@ -4,6 +4,32 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.6] - 2026-12-09
+
+### Added
+
+- **Schema-aware error hints in `scry_sql`.** When a query references a
+  column that does not exist on `scry__doc`, the error response now
+  includes a targeted hint. Querying `tags` returns a note that tags
+  live in `scry__doc_tag` with a ready-to-copy join example. Querying
+  `seeded_questions` returns a note pointing to
+  `scry__doc_seeded_question`. Other missing columns receive a generic
+  schema-reference hint.
+
+- **Tag join and FTS examples in `scry_sql` tool description.** The tool
+  description now carries an `IMPORTANT` note that `scry__doc` has no
+  `tags` or `seeded_questions` columns, two ready-to-copy `scry__doc_tag`
+  join examples (filter-by-tag and group_concat), and an FTS example
+  using `scry__doc_fts`.
+
+- **Schema note in MCP server instructions.** The `scry` server
+  instructions block now includes a compact schema note: no `tags` column
+  on `scry__doc`, tags via `scry__doc_tag` join, seeded questions via
+  `scry__doc_seeded_question`, with inline examples for both tag-filter
+  and FTS queries.
+
+198/198 tests pass.
+
 ## [0.21.5] - 2026-12-09
 
 ### Added

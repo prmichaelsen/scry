@@ -44,3 +44,27 @@ def test_run_query_blocks_mutator(conn):
 def test_empty_query_rejected():
     assert validate_query("") is not None
     assert validate_query("   ") is not None
+
+
+def test_no_such_column_tags_returns_hint(conn):
+    """Querying a 'tags' column on scry__doc returns a hint pointing to scry__doc_tag."""
+    out = run_query(conn, "SELECT id, tags FROM scry__doc")
+    assert "error" in out
+    assert "scry__doc_tag" in out["error"]
+    assert "join" in out["error"].lower()
+
+
+def test_no_such_column_seeded_questions_returns_hint(conn):
+    """Querying a 'seeded_questions' column returns a hint pointing to scry__doc_seeded_question."""
+    out = run_query(conn, "SELECT id, seeded_questions FROM scry__doc")
+    assert "error" in out
+    assert "scry__doc_seeded_question" in out["error"]
+
+
+def test_no_such_column_generic_returns_hint(conn):
+    """Unknown missing columns return a generic schema hint."""
+    out = run_query(conn, "SELECT id, nonexistent_col FROM scry__doc")
+    assert "error" in out
+    assert "no such column" in out["error"]
+    # Generic hint points to the schema
+    assert "scry__doc_tag" in out["error"] or "schema" in out["error"].lower()

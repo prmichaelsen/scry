@@ -114,7 +114,17 @@ Mechanical notes: this server indexes in-file @scry.* markers into a
 SQLite cache (project.db). Query via scry_sql (read-only SQL). All
 marker IDs MUST be minted via scry_mint before writing — never invent
 IDs. The mint response contains per-field instructions — follow them
-exactly. The file watcher keeps the DB in sync with disk automatically."""
+exactly. The file watcher keeps the DB in sync with disk automatically.
+
+Schema note: scry__doc has NO "tags" column and NO "seeded_questions"
+column. Tags live in scry__doc_tag (join table: doc_id, tag). Seeded
+questions live in scry__doc_seeded_question (doc_id, ordinal, question).
+Tag join example:
+  SELECT d.id, d.summary FROM scry__doc d
+  JOIN scry__doc_tag t ON t.doc_id = d.id WHERE t.tag = 'topic:auth'
+FTS example:
+  SELECT d.id, d.summary FROM scry__doc d
+  JOIN scry__doc_fts f ON f.id = d.id WHERE scry__doc_fts MATCH 'auth'"""
 
 
 def run_server() -> None:
