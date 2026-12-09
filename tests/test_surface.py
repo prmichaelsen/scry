@@ -681,3 +681,66 @@ def test_surface_extras_queryable_via_json1(conn, project_tree):
     assert row["tier"] == "gold"
     # SQLite stores JSON booleans as integers when extracted.
     assert row["active"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Option A — mtime skip (v0.21.4)
+# ---------------------------------------------------------------------------
+
+def test_surface_skips_unchanged_file_on_second_run(conn, project_tree):
+    """Second surface() on an unchanged file reports files_skipped=1."""
+    f = project_tree / "agent" / "tasks" / "ex.md"
+    _write(f, DOC_BLOCK)
+    # First surface: no prior mtime — re-indexes and stores float mtime.
+    out1 = surface(conn, project_root=project_tree)
+    assert out1["files_skipped"] == 0
+
+    # Verify last_modified is now a float mtime.
+    row = conn.execute(
+        "SELECT last_modified FROM scry__file WHERE path = 'agent/tasks/ex.md'"
+    ).fetchone()
+    assert row is not None
+    # Must be parseable as a float and be a plausible Unix timestamp (> 1e9).
+    assert float(row["last_modified"]) > 1e9
+
+    # Second surface: mtime unchanged — file skipped entirely.
+    out2 = surface(conn, project_root=project_tree)
+    assert out2["files_skipped"] == 1
+
+
+def test_surface_force_bypasses_mtime_skip(conn, project_tree):
+    """surface(force=True) re-indexes even when mtime is unchanged."""
+    f = project_tree / "agent" / "tasks" / "ex.md"
+    _write(f, DOC_BLOCK)
+    surface(conn, project_root=project_tree)   # stores mtime
+
+    out = surface(conn, project_root=project_tree, force=True)
+    assert out["files_skipped"] == 0
+
+
+def test_surface_reinspects_file_after_mtime_change(conn, project_tree):
+    """When a file's mtime changes, surface() re-indexes it."""
+    import time
+
+    f = project_tree / "agent" / "tasks" / "ex.md"
+    _write(f, DOC_BLOCK)
+    surface(conn, project_root=project_tree)  # first run stores mtime
+
+    # Touch the file to advance its mtime.
+    time.sleep(0.01)
+    f.write_text(DOC_BLOCK, encoding="utf-8")  # same content, new mtime
+
+    out = surface(conn, project_root=project_tree)
+    assert out["files_skipped"] == 0
+
+
+def test_surface_mtime_skip_does_not_flag_file_as_missing(conn, project_tree):
+    """A skipped-mtime file must not appear in flagged_missing."""
+    f = project_tree / "agent" / "tasks" / "ex.md"
+    _write(f, DOC_BLOCK)
+    surface(conn, project_root=project_tree)   # first run
+
+    out = surface(conn, project_root=project_tree)   # second run, file skipped
+    assert out["files_skipped"] == 1
+    flagged_paths = [x["path"] for x in out["flagged_missing"]]
+    assert "agent/tasks/ex.md" not in flagged_paths

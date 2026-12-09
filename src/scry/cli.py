@@ -134,7 +134,14 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
 
     p_surface = sub.add_parser("surface", help="One-shot batch reindex of the project tree.")
-    p_surface.add_argument("--force", action="store_true", help="Hard-delete records whose source file is gone.")
+    p_surface.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Hard-delete records whose source file is gone AND bypass the "
+            "mtime skip so every file is re-indexed from scratch."
+        ),
+    )
 
     p_scrub = sub.add_parser(
         "scrub",

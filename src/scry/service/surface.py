@@ -647,8 +647,10 @@ def surface(
     Args:
         conn: Open SQLite connection.
         project_root: Project root override (defaults to config value).
-        force: If True, hard-deletes records whose files no longer exist
-               (within the scope when path is set).
+        force: If True, (a) hard-deletes records whose files no longer exist
+               and (b) bypasses the mtime skip — every file is re-indexed
+               regardless of whether its mtime has changed since the last
+               surface. Use for explicit full rebuilds.
         path: Optional scope — relative to project root.
               None  → full corpus walk (existing behaviour).
               <file> → re-index exactly that one file.
@@ -667,7 +669,7 @@ def surface(
         scope_is_file = abs_scope.is_file()
 
     visited_paths: set[str] = set()
-    counts = {"files_scanned": 0, "markers_indexed": 0}
+    counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
     if path is None:
         # Full walk: warnings are derived state — wipe and rebuild from scratch.
@@ -681,14 +683,64 @@ def surface(
         assert abs_scope is not None
         files_iter = _walk_project(abs_scope)
 
+    # Load mtime cache from scry__file before the loop so each file needs at
+    # most one stat() call rather than a DB round-trip.  Only populated when
+    # not forcing a full rebuild — force=True means re-index everything.
+    mtime_cache: dict[str, float] = {}
+    if not force:
+        try:
+            rows = conn.execute(
+                "SELECT path, last_modified FROM scry__file"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for r in rows:
+            try:
+                mtime_cache[r["path"]] = float(r["last_modified"])
+            except (TypeError, ValueError):
+                # Stored as a date string from an older version — not a valid
+                # float mtime.  Treat as "not known"; file will be re-indexed
+                # and the mtime stored as a float on this run.
+                pass
+
     for fp in files_iter:
         rel = str(fp.relative_to(root))
         visited_paths.add(rel)
         counts["files_scanned"] += 1
+
+        # Mtime skip: if the file's mtime matches the value stored from the last
+        # surface, skip the read + parse + write entirely.  Bypassed when
+        # force=True so explicit full rebuilds always re-index every file.
+        try:
+            current_mtime = os.stat(fp).st_mtime
+        except OSError:
+            current_mtime = None
+
+        if (
+            not force
+            and current_mtime is not None
+            and mtime_cache.get(rel) == current_mtime
+        ):
+            counts["files_skipped"] += 1
+            continue
+
         parsed = reindex_file(conn, fp, root)
         counts["markers_indexed"] += (
             len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
         )
+
+        # Persist float mtime so the NEXT surface() can skip this file when
+        # unchanged.  UPDATE is a no-op for paths not in scry__file (excluded
+        # files); those never get a mtime row, so they're re-parsed each run.
+        # Store as str(mtime) — the last_modified column has TEXT affinity;
+        # passing a raw Python float lets SQLite convert it to text with
+        # reduced precision, breaking the equality check on the next run.
+        # str() uses Python's full round-trip repr, so float(str(x)) == x.
+        if current_mtime is not None:
+            conn.execute(
+                "UPDATE scry__file SET last_modified = ? WHERE path = ?",
+                (str(current_mtime), rel),
+            )
 
     # Flag any DB record whose current_path is not on disk.
     # When path is set, only consider docs within the scope.
@@ -779,6 +831,7 @@ def surface(
     return {
         "scope": path,
         "files_scanned": counts["files_scanned"],
+        "files_skipped": counts["files_skipped"],
         "markers_indexed": counts["markers_indexed"],
         "flagged_missing": flagged,
         "force_deleted": deleted,
