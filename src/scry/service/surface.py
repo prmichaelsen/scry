@@ -12,7 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from scry.config import BINARY_SNIFF_BYTES, EXCLUDED_DIRS, get_project_root
+from scry.config import (
+    BINARY_SNIFF_BYTES,
+    EXCLUDED_DIRS,
+    BodyConfig,
+    MarkerScopes,
+    ScopeGlobs,
+    get_body_config,
+    get_marker_scopes,
+    get_project_root,
+)
 from scry.domain.markers import (
     AnchorMarker,
     BindMarker,
@@ -73,8 +82,21 @@ _FILE_MAX_BYTES = 128 * 1024   # 128 KB
 _FILE_MAX_LINE_CHARS = 10_000
 
 
-def _should_index_body(path: Path, rel_path: str, body: str) -> bool:
-    """Return True if this file's body should be indexed in scry__file."""
+def _should_index_body(
+    path: Path,
+    rel_path: str,
+    body: str,
+    body_config: "BodyConfig | None" = None,
+) -> bool:
+    """Return True if this file's body should be indexed in scry__file.
+
+    When body_config is provided, also applies body_mode and [scope.body]
+    glob filtering on top of the hard-coded extension/segment exclusions.
+    """
+    # body_mode gate: "off" suppresses all body FTS indexing.
+    if body_config is not None and body_config.mode == "off":
+        return False
+
     # Extension exclusion
     if path.suffix.lower() in _FILE_EXCLUDED_EXTENSIONS:
         return False
@@ -93,6 +115,12 @@ def _should_index_body(path: Path, rel_path: str, body: str) -> bool:
     # Long-line heuristic
     if any(len(line) > _FILE_MAX_LINE_CHARS for line in body.splitlines()):
         return False
+
+    # body_mode = "scoped": apply [scope.body] glob filtering.
+    if body_config is not None and body_config.mode == "scoped":
+        if not _matches_scope_globs(rel_path, body_config.scope):
+            return False
+
     return True
 
 
@@ -126,6 +154,20 @@ def _load_gitignore_spec(dirpath: Path) -> "Any | None":
         return None
 
 
+def _load_scryignore_spec(dirpath: Path) -> "Any | None":
+    """Load a .scryignore file using the same gitwildmatch syntax as .gitignore."""
+    si = dirpath / ".scryignore"
+    if not si.is_file():
+        return None
+    try:
+        import pathspec
+        return pathspec.PathSpec.from_lines("gitwildmatch", si.read_text(errors="replace").splitlines())
+    except ImportError:
+        return None
+    except Exception:
+        return None
+
+
 def _is_gitignored(path: Path, gitignore_specs: "dict[Path, Any]") -> bool:
     real_path = path.resolve()
     for real_dir, spec in gitignore_specs.items():
@@ -140,10 +182,43 @@ def _is_gitignored(path: Path, gitignore_specs: "dict[Path, Any]") -> bool:
     return False
 
 
+def _is_scryignored(path: Path, scryignore_specs: "dict[Path, Any]") -> bool:
+    """Return True if path matches any .scryignore spec in the ancestor chain."""
+    real_path = path.resolve()
+    for real_dir, spec in scryignore_specs.items():
+        if spec is None:
+            continue
+        try:
+            rel = real_path.relative_to(real_dir)
+        except ValueError:
+            continue
+        if spec.match_file(str(rel)):
+            return True
+    return False
+
+
+def _matches_scope_globs(rel_path: str, globs: ScopeGlobs) -> bool:
+    """Return True if rel_path is in scope: matches at least one include and no exclude."""
+    try:
+        import pathspec
+    except ImportError:
+        return True  # graceful fallback: include everything
+    norm = rel_path.replace("\\", "/")
+    inc_spec = pathspec.PathSpec.from_lines("gitwildmatch", globs.include)
+    if not inc_spec.match_file(norm):
+        return False
+    if globs.exclude:
+        exc_spec = pathspec.PathSpec.from_lines("gitwildmatch", globs.exclude)
+        if exc_spec.match_file(norm):
+            return False
+    return True
+
+
 def _walk_project(root: Path) -> Iterable[Path]:
-    """Walk project tree following symlinks with cycle detection and .gitignore filtering."""
+    """Walk project tree following symlinks, with .gitignore and .scryignore filtering."""
     visited: set[Path] = set()
     gitignore_specs: dict[Path, Any] = {}
+    scryignore_specs: dict[Path, Any] = {}
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         dp = Path(dirpath)
@@ -157,19 +232,29 @@ def _walk_project(root: Path) -> Iterable[Path]:
         if spec is not None:
             gitignore_specs[real] = spec
 
+        scry_spec = _load_scryignore_spec(dp)
+        if scry_spec is not None:
+            scryignore_specs[real] = scry_spec
+
         dirnames[:] = [
             d for d in dirnames
             if d not in EXCLUDED_DIRS
             and not d.startswith(".")
             and (
                 (dp / d).is_symlink()
-                or not _is_gitignored(dp / d, gitignore_specs)
+                or (
+                    not _is_gitignored(dp / d, gitignore_specs)
+                    and not _is_scryignored(dp / d, scryignore_specs)
+                )
             )
         ]
 
         for fn in filenames:
             fp = dp / fn
-            if not _is_gitignored(fp, gitignore_specs):
+            if (
+                not _is_gitignored(fp, gitignore_specs)
+                and not _is_scryignored(fp, scryignore_specs)
+            ):
                 yield fp
 
 
@@ -450,13 +535,16 @@ def upsert_file(
     project_root: Path,
     first_doc_id: str | None,
     body: str,
+    body_config: "BodyConfig | None" = None,
 ) -> bool:
     """Upsert a file body into scry__file if it passes exclusion checks.
 
     Returns True if the row was written (new or updated), False if skipped.
+    When body_config is provided, body_mode and [scope.body] globs are also
+    applied before the hard-coded exclusion checks.
     """
     rel_path = str(abs_path.relative_to(project_root))
-    if not _should_index_body(abs_path, rel_path, body):
+    if not _should_index_body(abs_path, rel_path, body, body_config):
         return False
 
     h = _body_hash(body)
@@ -520,6 +608,8 @@ def reindex_file(
     abs_path: Path,
     project_root: Path,
     _commit: bool = True,
+    _body_config: "BodyConfig | None" = None,
+    _marker_scopes: "MarkerScopes | None" = None,
 ) -> ParseResult:
     """Parse a single file and upsert its markers.
 
@@ -532,6 +622,11 @@ def reindex_file(
             writing.  Pass False when the caller batches commits itself
             (e.g. surface() with batch_size > 1).  The watcher always
             passes the default to preserve per-file commit latency.
+        _body_config: When provided, applies body_mode and [scope.body]
+            glob filtering to body FTS indexing for this file.
+        _marker_scopes: When provided, applies [scope.entry/anchor/bind]
+            filtering — skips upserts for marker types whose scope
+            excludes this file.
     """
     rel_path = str(abs_path.relative_to(project_root))
     if _is_binary(abs_path):
@@ -542,51 +637,65 @@ def reindex_file(
         return ParseResult()
     parsed = parse_markers(content)
 
-    for d in parsed.docs:
-        upsert_doc(conn, d, rel_path)
+    # Determine which marker types are in scope for this file.
+    index_entries = True
+    index_anchors = True
+    index_binds = True
+    if _marker_scopes is not None:
+        index_entries = _matches_scope_globs(rel_path, _marker_scopes.entry)
+        index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
+        index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
 
-    # The first doc in the file owns anchors and binds.
-    first_doc_id: str | None = parsed.docs[0].id if parsed.docs else None
+    if index_entries:
+        for d in parsed.docs:
+            upsert_doc(conn, d, rel_path)
+
+    # The first doc in the file owns anchors and binds (when entries are indexed).
+    first_doc_id: str | None = (
+        parsed.docs[0].id if (parsed.docs and index_entries) else None
+    )
 
     # Index file body (skipped for binary-ish / excluded files).
-    upsert_file(conn, abs_path, project_root, first_doc_id, content)
+    upsert_file(conn, abs_path, project_root, first_doc_id, content, _body_config)
 
-    # Clean stale anchors that were previously owned by this file's doc(s).
-    current_doc_ids = {d.id for d in parsed.docs}
-    seen_anchor_ids = {m.name for m in parsed.anchors}
-    if current_doc_ids:
-        placeholders = ",".join("?" * len(current_doc_ids))
-        existing_anchors = {
-            r["id"]
-            for r in conn.execute(
-                f"SELECT id FROM scry__anchor WHERE doc_id IN ({placeholders})",
-                tuple(current_doc_ids),
-            ).fetchall()
-        }
-        for stale_id in existing_anchors - seen_anchor_ids:
-            conn.execute("DELETE FROM scry__anchor WHERE id = ?", (stale_id,))
+    if index_anchors:
+        # Clean stale anchors that were previously owned by this file's doc(s).
+        current_doc_ids = {d.id for d in parsed.docs} if index_entries else set()
+        seen_anchor_ids = {m.name for m in parsed.anchors}
+        if current_doc_ids:
+            placeholders = ",".join("?" * len(current_doc_ids))
+            existing_anchors = {
+                r["id"]
+                for r in conn.execute(
+                    f"SELECT id FROM scry__anchor WHERE doc_id IN ({placeholders})",
+                    tuple(current_doc_ids),
+                ).fetchall()
+            }
+            for stale_id in existing_anchors - seen_anchor_ids:
+                conn.execute("DELETE FROM scry__anchor WHERE id = ?", (stale_id,))
 
-    for a in parsed.anchors:
-        upsert_anchor(conn, a, first_doc_id, rel_path)
+        for a in parsed.anchors:
+            upsert_anchor(conn, a, first_doc_id, rel_path)
 
-    # Clean stale binds for the source doc.
-    seen_bind_keys = {(_split_ref(m.ref)[0], _split_ref(m.ref)[1]) for m in parsed.binds}
-    if first_doc_id is not None:
-        existing_binds = {
-            (r["target_id"], r["target_fragment"])
-            for r in conn.execute(
-                "SELECT target_id, target_fragment FROM scry__bind WHERE source_doc_id = ?",
-                (first_doc_id,),
-            ).fetchall()
-        }
-        for stale_tid, stale_frag in existing_binds - seen_bind_keys:
-            conn.execute(
-                "DELETE FROM scry__bind WHERE source_doc_id = ? AND target_id = ? AND target_fragment = ?",
-                (first_doc_id, stale_tid, stale_frag),
-            )
+    if index_binds:
+        # Clean stale binds for the source doc.
+        seen_bind_keys = {(_split_ref(m.ref)[0], _split_ref(m.ref)[1]) for m in parsed.binds}
+        if first_doc_id is not None:
+            existing_binds = {
+                (r["target_id"], r["target_fragment"])
+                for r in conn.execute(
+                    "SELECT target_id, target_fragment FROM scry__bind WHERE source_doc_id = ?",
+                    (first_doc_id,),
+                ).fetchall()
+            }
+            for stale_tid, stale_frag in existing_binds - seen_bind_keys:
+                conn.execute(
+                    "DELETE FROM scry__bind WHERE source_doc_id = ? AND target_id = ? AND target_fragment = ?",
+                    (first_doc_id, stale_tid, stale_frag),
+                )
 
-    for bind in parsed.binds:
-        upsert_bind(conn, bind, first_doc_id, rel_path)
+        for bind in parsed.binds:
+            upsert_bind(conn, bind, first_doc_id, rel_path)
 
     _record_warnings(conn, parsed, rel_path)
     if _commit:
@@ -656,6 +765,8 @@ def surface(
     rebuild: bool = False,
     batch_size: int = 50,
     _rebuild_db_path: Path | None = None,
+    _body_config: "BodyConfig | None" = None,
+    _marker_scopes: "MarkerScopes | None" = None,
 ) -> dict[str, Any]:
     """Walk the project (or a scoped path), reindex files, then flag/cleanup missing rows.
 
@@ -688,8 +799,14 @@ def surface(
                  Defaults to 50, which cuts fsync calls by ~98% on a cold walk.
         _rebuild_db_path: Override the DB path used to place ``project.db.new``.
                           For tests only; production always uses ``get_db_path()``.
+        _body_config: Override body config (default: read from project config.toml).
+        _marker_scopes: Override marker scopes (default: read from project config.toml).
     """
     root = project_root or get_project_root()
+
+    # Load body/marker scope config once for this surface run.
+    body_cfg = _body_config if _body_config is not None else get_body_config(root)
+    marker_scps = _marker_scopes if _marker_scopes is not None else get_marker_scopes(root)
 
     # Validate and resolve scoped path.
     scope_is_file: bool | None = None
@@ -788,7 +905,12 @@ def surface(
 
             # Batch-commit mode: reindex_file skips its own commit (_commit=False)
             # and the caller commits every batch_size files instead.
-            parsed = reindex_file(_wconn, fp, root, _commit=False)
+            parsed = reindex_file(
+                _wconn, fp, root,
+                _commit=False,
+                _body_config=body_cfg,
+                _marker_scopes=marker_scps,
+            )
             counts["markers_indexed"] += (
                 len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
             )
@@ -885,6 +1007,28 @@ def surface(
                     _wconn.execute("DELETE FROM scry__file WHERE path = ?", (r["path"],))
                     body_pruned += 1
 
+        # Body scope cleanup: on a full surface walk, prune scry__file rows
+        # that are now out of scope (body_mode changed or scope narrowed).
+        # - body_mode = "off": delete ALL scry__file rows.
+        # - body_mode = "scoped": delete rows whose paths no longer match scope.
+        # Skipped for path-scoped runs (only full walk guarantees completeness).
+        body_scope_pruned = 0
+        if path is None and body_cfg.mode != "on":
+            all_body_paths = _wconn.execute("SELECT path FROM scry__file").fetchall()
+            for r in all_body_paths:
+                p = r["path"]
+                if body_cfg.mode == "off":
+                    _wconn.execute("DELETE FROM scry__file WHERE path = ?", (p,))
+                    body_scope_pruned += 1
+                elif body_cfg.mode == "scoped":
+                    # Also check hard-coded exclusions via the full _should_index_body
+                    # path check on a fake empty body — this is enough for the
+                    # path/segment/ext checks (body content not needed here).
+                    abs_p = root / p
+                    if not _should_index_body(abs_p, p, "", body_cfg):
+                        _wconn.execute("DELETE FROM scry__file WHERE path = ?", (p,))
+                        body_scope_pruned += 1
+
         _wconn.commit()
 
         warnings = _wconn.execute(
@@ -906,6 +1050,7 @@ def surface(
             "flagged_missing": flagged,
             "force_deleted": deleted,
             "body_pruned": body_pruned,
+            "body_scope_pruned": body_scope_pruned,
             "warnings": {"counts": warning_counts, "sample": sample, "hint": "query scry__warning for the full list"},
             "force": force,
             "rebuild": rebuild,

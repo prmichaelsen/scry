@@ -9,7 +9,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from scry.config import MarkerMode, get_db_path, get_marker_mode, get_project_root
+from scry.config import BodyMode, MarkerMode, get_body_config, get_db_path, get_marker_mode, get_project_root
 from scry.service.migration import run_migrations
 from scry.service.watcher import ScryWatcher
 from scry.tools import register_tools
@@ -132,9 +132,10 @@ def run_server() -> None:
     from scry.config import get_scry_dir
 
     marker_mode = get_marker_mode()
+    body_mode: BodyMode = get_body_config().mode
     instructions = _build_instructions(marker_mode)
     mcp = FastMCP("scry", instructions=instructions)
-    register_tools(mcp, marker_mode=marker_mode)
+    register_tools(mcp, marker_mode=marker_mode, body_mode=body_mode)
 
     # Keep the rebuildable cache (data/, runtime/) out of git even when
     # the server is pointed at a project that never ran `scry init`.

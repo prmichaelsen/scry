@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -55,6 +56,81 @@ def get_marker_mode(project_root: Path | None = None) -> MarkerMode:
     if mode not in _VALID_MARKER_MODES:
         return "inline"
     return mode  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
+# Body mode + scope config
+# ---------------------------------------------------------------------------
+
+BodyMode = Literal["on", "scoped", "off"]
+
+_VALID_BODY_MODES: frozenset[str] = frozenset({"on", "scoped", "off"})
+
+
+@dataclass
+class ScopeGlobs:
+    """Include/exclude glob lists for a single scope dimension."""
+    include: list[str] = field(default_factory=lambda: ["**"])
+    exclude: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BodyConfig:
+    """Config for body FTS indexing (body_mode + [scope.body])."""
+    mode: BodyMode = "on"
+    scope: ScopeGlobs = field(default_factory=ScopeGlobs)
+
+
+@dataclass
+class MarkerScopes:
+    """Per-marker-type scope config ([scope.entry/anchor/bind])."""
+    entry: ScopeGlobs = field(default_factory=ScopeGlobs)
+    anchor: ScopeGlobs = field(default_factory=ScopeGlobs)
+    bind: ScopeGlobs = field(default_factory=ScopeGlobs)
+
+
+def _parse_scope_globs(raw: object) -> ScopeGlobs:
+    """Parse a [scope.X] table from TOML data into a ScopeGlobs."""
+    if not isinstance(raw, dict):
+        return ScopeGlobs()
+    include = raw.get("include", ["**"])
+    exclude = raw.get("exclude", [])
+    if not isinstance(include, list):
+        include = ["**"]
+    if not isinstance(exclude, list):
+        exclude = []
+    return ScopeGlobs(include=list(include), exclude=list(exclude))
+
+
+def _load_config_toml(project_root: Path | None) -> dict:
+    config_path = get_scry_dir(project_root) / "config.toml"
+    if not config_path.is_file():
+        return {}
+    try:
+        return tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def get_body_config(project_root: Path | None = None) -> BodyConfig:
+    """Read body_mode and [scope.body] from config.toml. Defaults to on."""
+    data = _load_config_toml(project_root)
+    mode = data.get("body_mode", "on")
+    if mode not in _VALID_BODY_MODES:
+        mode = "on"
+    scope = _parse_scope_globs(data.get("scope", {}).get("body", {}))
+    return BodyConfig(mode=mode, scope=scope)  # type: ignore[arg-type]
+
+
+def get_marker_scopes(project_root: Path | None = None) -> MarkerScopes:
+    """Read [scope.entry], [scope.anchor], [scope.bind] from config.toml."""
+    data = _load_config_toml(project_root)
+    scope = data.get("scope", {})
+    return MarkerScopes(
+        entry=_parse_scope_globs(scope.get("entry", {})),
+        anchor=_parse_scope_globs(scope.get("anchor", {})),
+        bind=_parse_scope_globs(scope.get("bind", {})),
+    )
 
 
 def get_db(db_path: Path | None = None) -> sqlite3.Connection:
