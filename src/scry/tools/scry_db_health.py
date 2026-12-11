@@ -15,6 +15,17 @@ _HARD_CORRUPTION_FRAGMENTS = (
     "malformed",
 )
 
+# All FTS5 virtual tables — probed after integrity_check to catch vtable
+# constructor failures that only surface at query time.
+_FTS_TABLES = [
+    "scry__doc_fts",
+    "scry__doc_tag_fts",
+    "scry__doc_seeded_question_fts",
+    "scry__anchor_fts",
+    "scry__bind_fts",
+    "scry__file_fts",
+]
+
 
 def _classify_open_error(exc: Exception) -> str:
     msg = str(exc).lower()
@@ -37,16 +48,22 @@ async def scry_db_health() -> str:
 
     Returns JSON with these fields:
 
-      status         "ok" | "corrupt" | "locked"
-      integrity      result of `PRAGMA integrity_check` (string), or null
-                     when the probe could not run (e.g. status=locked)
-      doc_count      integer row count of `scry__doc`, or null when the
-                     table does not exist yet (fresh / unmigrated DB)
+      status           "ok" | "corrupt" | "locked"
+      integrity        result of `PRAGMA integrity_check` (string), or
+                       null when the probe could not run (e.g. locked)
+      fts_probe        "ok" | "failed" | null — null means integrity_check
+                       did not pass (probe was not reached). "failed" sets
+                       status="corrupt". Run `scry repair --fts` or
+                       `scry_repair_fts` to rebuild the FTS tables.
+      fts_probe_error  "table_name: error" when fts_probe="failed";
+                       null otherwise
+      doc_count        integer row count of `scry__doc`, or null when the
+                       table does not exist yet (fresh / unmigrated DB)
       doc_count_error  populated when doc_count is null and the count
-                     query failed for a known-benign reason (table
-                     missing); null otherwise
-      db_path        absolute path to the project.db file probed
-      error          string explanation when status != "ok"; null otherwise
+                       query failed for a known-benign reason (table
+                       missing); null otherwise
+      db_path          absolute path to the project.db file probed
+      error            string explanation when status != "ok"; null otherwise
 
     Status semantics for substrate decisions:
 
@@ -70,6 +87,8 @@ async def scry_db_health() -> str:
     payload: dict = {
         "status": "ok",
         "integrity": None,
+        "fts_probe": None,
+        "fts_probe_error": None,
         "doc_count": None,
         "doc_count_error": None,
         "db_path": str(db_path),
@@ -111,6 +130,27 @@ async def scry_db_health() -> str:
             payload["status"] = "corrupt"
             payload["error"] = f"integrity_check: {integrity_value}"
             return serialize(payload)
+
+        # Probe each FTS table. PRAGMA integrity_check covers B-tree pages
+        # but does not exercise FTS5 vtable constructors. A vtable failure
+        # only surfaces when the table is actually queried.
+        for fts_table in _FTS_TABLES:
+            try:
+                conn.execute(f"SELECT count(*) FROM {fts_table}").fetchone()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "no such table" in msg:
+                    # Fresh / unmigrated DB — not corrupt.
+                    continue
+                payload["status"] = "corrupt"
+                payload["fts_probe"] = "failed"
+                payload["fts_probe_error"] = f"{fts_table}: {exc}"
+                payload["error"] = (
+                    f"FTS vtable failure on {fts_table}: {exc}. "
+                    "Run `scry repair --fts` or `scry_repair_fts` to rebuild."
+                )
+                return serialize(payload)
+        payload["fts_probe"] = "ok"
 
         try:
             count_row = conn.execute("SELECT count(*) FROM scry__doc").fetchone()

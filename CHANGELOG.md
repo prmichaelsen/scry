@@ -4,6 +4,38 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-11
+
+### Added
+
+- **FTS probe in `scry_db_health`.** After `PRAGMA integrity_check`
+  returns "ok", the tool now queries each of the six FTS virtual tables
+  (`scry__doc_fts`, `scry__doc_tag_fts`, `scry__doc_seeded_question_fts`,
+  `scry__anchor_fts`, `scry__bind_fts`, `scry__file_fts`) to detect vtable
+  constructor failures that `integrity_check` does not cover. A vtable
+  failure sets `status="corrupt"` and populates two new response fields:
+  `fts_probe` ("ok" | "failed" | null) and `fts_probe_error`
+  ("table_name: error"). The error message includes a hint to run
+  `scry repair --fts` or `scry_repair_fts`. On a fresh/unmigrated DB
+  "no such table" is treated as benign (not corrupt). Existing status
+  semantics and all prior fields are unchanged.
+
+- **`scry repair --fts` CLI subcommand.** Rebuilds all FTS tables from
+  their source content tables. External-content tables
+  (`scry__doc_fts`, `scry__anchor_fts`, `scry__bind_fts`,
+  `scry__file_fts`) are rebuilt via the FTS5 `'rebuild'` command.
+  Standalone tables (`scry__doc_tag_fts`,
+  `scry__doc_seeded_question_fts`) are repopulated via DELETE + re-INSERT
+  from their source join tables. Runs `PRAGMA integrity_check` first and
+  exits with an error if the main tables are corrupt (use
+  `scry surface --rebuild` in that case). Output is JSON.
+
+- **`scry_repair_fts` MCP tool.** Async MCP wrapper around
+  `scry repair --fts`. Registered in both `inline` and `off` marker
+  modes. Returns JSON with `ok`, `error`, and `rebuilt` fields.
+
+209/209 tests pass.
+
 ## [0.21.6] - 2026-12-09
 
 ### Added

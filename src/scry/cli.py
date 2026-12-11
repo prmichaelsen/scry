@@ -122,6 +122,21 @@ def _cmd_scrub(args: argparse.Namespace) -> int:
     return 0 if "error" not in result else 1
 
 
+def _cmd_repair(args: argparse.Namespace) -> int:
+    from scry.config import get_db
+    from scry.service.migration import run_migrations
+    from scry.service.repair import repair_fts
+
+    conn = get_db()
+    try:
+        run_migrations(conn=conn)
+        result = repair_fts(conn=conn)
+    finally:
+        conn.close()
+    print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 1
+
+
 def _cmd_version() -> int:
     print(__version__)
     return 0
@@ -171,6 +186,22 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
+    p_repair = sub.add_parser(
+        "repair",
+        help="Repair the scry database index.",
+    )
+    p_repair.add_argument(
+        "--fts",
+        action="store_true",
+        default=False,
+        help=(
+            "Rebuild all FTS (full-text search) tables from their source content tables. "
+            "Safe when main tables (scry__doc, scry__anchor, etc.) are intact. "
+            "Runs PRAGMA integrity_check first and exits with an error if the main "
+            "tables are corrupt — use `scry surface --rebuild` in that case."
+        ),
+    )
+
     sub.add_parser("serve", help="Run the MCP server (default if no subcommand given).")
     sub.add_parser("version", help="Print the package version.")
 
@@ -183,6 +214,11 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_surface(args)
     if args.command == "scrub":
         return _cmd_scrub(args)
+    if args.command == "repair":
+        if not args.fts:
+            p_repair.print_help()
+            return 2
+        return _cmd_repair(args)
     if args.command == "version":
         return _cmd_version()
     parser.print_help()

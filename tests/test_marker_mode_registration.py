@@ -26,7 +26,9 @@ def _register(marker_mode: str) -> list[str]:
 
 
 def test_off_mode_registers_only_grep_surface_health() -> None:
-    assert set(_register("off")) == {"scry_grep", "scry_surface", "scry_db_health"}
+    assert set(_register("off")) == {
+        "scry_grep", "scry_surface", "scry_db_health", "scry_repair_fts"
+    }
 
 
 def test_off_mode_omits_marker_tools() -> None:
@@ -54,6 +56,7 @@ def test_inline_mode_registers_full_toolset() -> None:
         "scry_script",
         "scry_grep",
         "scry_db_health",
+        "scry_repair_fts",
     ):
         assert tool in registered
 
