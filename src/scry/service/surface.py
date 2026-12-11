@@ -515,12 +515,23 @@ def _record_warnings(conn: sqlite3.Connection, parsed: ParseResult, rel_path: st
 # reindex_file
 # ---------------------------------------------------------------------------
 
-def reindex_file(conn: sqlite3.Connection, abs_path: Path, project_root: Path) -> ParseResult:
+def reindex_file(
+    conn: sqlite3.Connection,
+    abs_path: Path,
+    project_root: Path,
+    _commit: bool = True,
+) -> ParseResult:
     """Parse a single file and upsert its markers.
 
     Associates anchors and binds with the first doc found in the same file
     (or None if the file has no doc marker).  Clears stale anchor/bind rows
     that previously came from this file's docs but no longer appear.
+
+    Args:
+        _commit: When True (the default), commit the transaction after
+            writing.  Pass False when the caller batches commits itself
+            (e.g. surface() with batch_size > 1).  The watcher always
+            passes the default to preserve per-file commit latency.
     """
     rel_path = str(abs_path.relative_to(project_root))
     if _is_binary(abs_path):
@@ -578,7 +589,8 @@ def reindex_file(conn: sqlite3.Connection, abs_path: Path, project_root: Path) -
         upsert_bind(conn, bind, first_doc_id, rel_path)
 
     _record_warnings(conn, parsed, rel_path)
-    conn.commit()
+    if _commit:
+        conn.commit()
     return parsed
 
 
@@ -642,6 +654,7 @@ def surface(
     force: bool = False,
     path: str | None = None,
     rebuild: bool = False,
+    batch_size: int = 50,
     _rebuild_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Walk the project (or a scoped path), reindex files, then flag/cleanup missing rows.
@@ -668,6 +681,11 @@ def surface(
                  False (default), all writes go directly to ``conn``.
                  ``rebuild=True`` and ``force=True`` are composable: build in
                  isolation AND bypass mtime skip.
+        batch_size: Number of files to process between commits during the main
+                 walk. Higher values reduce fsync overhead on cold walks at the
+                 cost of more work lost if the process is killed mid-walk.
+                 Set to 1 for per-file commit behaviour (matches the watcher).
+                 Defaults to 50, which cuts fsync calls by ~98% on a cold walk.
         _rebuild_db_path: Override the DB path used to place ``project.db.new``.
                           For tests only; production always uses ``get_db_path()``.
     """
@@ -746,6 +764,7 @@ def surface(
                     # and the mtime stored as a float on this run.
                     pass
 
+        _batch_counter = 0  # files processed since last batch commit
         for fp in files_iter:
             rel = str(fp.relative_to(root))
             visited_paths.add(rel)
@@ -767,7 +786,9 @@ def surface(
                 counts["files_skipped"] += 1
                 continue
 
-            parsed = reindex_file(_wconn, fp, root)
+            # Batch-commit mode: reindex_file skips its own commit (_commit=False)
+            # and the caller commits every batch_size files instead.
+            parsed = reindex_file(_wconn, fp, root, _commit=False)
             counts["markers_indexed"] += (
                 len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
             )
@@ -784,6 +805,11 @@ def surface(
                     "UPDATE scry__file SET last_modified = ? WHERE path = ?",
                     (str(current_mtime), rel),
                 )
+
+            _batch_counter += 1
+            if _batch_counter >= batch_size:
+                _wconn.commit()
+                _batch_counter = 0
 
         # Flag any DB record whose current_path is not on disk.
         # When path is set, only consider docs within the scope.

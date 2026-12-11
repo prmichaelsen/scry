@@ -743,7 +743,7 @@ wheels = [
 
 [[package]]
 name = "scry-mcp"
-version = "0.21.6"
+version = "0.22.1"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -766,21 +766,21 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "scry-parse", specifier = ">=1.2.1" },
+    { name = "scry-parse", specifier = ">=1.2.2" },
     { name = "watchdog", specifier = ">=4.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "scry-parse"
-version = "1.2.1"
+version = "1.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/89/ca/37ee444589644c95488c72aca854178db2ce22f0698eba29878ef326374a/scry_parse-1.2.1.tar.gz", hash = "sha256:a884746794209012f26b484f2591c625d202b9e14371d59d1ebf48e5eb7b3af7", size = 43903, upload-time = "2026-09-21T20:47:56.97Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/16/83/bc643ab00b7a91ca3a858ba8bb8ce86e743c2dbbe4f4dc97d5a3d9663713/scry_parse-1.2.2.tar.gz", hash = "sha256:4599a978a39d865ccc421e3996f3ebafb05be853ef3aefcf4d8e1f9dd63ff889", size = 44129, upload-time = "2026-12-11T17:57:10.129Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/6e/db4d6c12a21709ae77051706f58bfbc91cd66e06658fa5fba5f00d0a9253/scry_parse-1.2.1-py3-none-any.whl", hash = "sha256:ebd11ab29a0c8d1e04b11322c8bb835a17bb5524284bb5c37622dfea8cd1dcc2", size = 17399, upload-time = "2026-09-21T20:47:55.826Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/d6/fb3e17ef7506031b02bd531bb3060b3b706b41ebe004c9a58c2bbe394a79/scry_parse-1.2.2-py3-none-any.whl", hash = "sha256:367bf8afd03079cee97e16f3482975ff558c1613464f93aefd0a1d13e2cea000", size = 17444, upload-time = "2026-12-11T17:57:09.368Z" },
 ]
 
 [[package]]

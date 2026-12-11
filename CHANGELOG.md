@@ -4,6 +4,24 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.1] - 2026-12-11
+
+### Changed
+
+- **Batch commits in `surface`.** `surface()` now commits after every
+  `batch_size` files processed (default 50) instead of after every file.
+  Reduces fsync calls by ~98% on a cold walk of 28,600 files. The watcher
+  still commits per file (uses `reindex_file` default `_commit=True`).
+  Set `batch_size=1` to restore per-file commit behaviour.
+
+- **`scry-parse>=1.2.2` dependency.** Picks up `CSafeLoader` for YAML
+  parsing (3–5× faster frontmatter parse when libyaml is available).
+
+- **`__version__` in `__init__.py` synced with `pyproject.toml`.** Was
+  stale at "0.21.6".
+
+211/211 tests pass.
+
 ## [0.22.0] - 2026-12-11
 
 ### Added

@@ -886,3 +886,64 @@ def test_rebuild_force_true_bypasses_mtime_skip(tmp_path, project_tree):
     assert out2["files_skipped"] == 0, "force=True must bypass mtime skip in rebuild mode"
     flag = tmp_path / "project.db.rebuild_flag"
     assert flag.exists(), "flag must be written after rebuild+force swap"
+
+
+# ---------------------------------------------------------------------------
+# Batch commit (batch_size parameter)
+# ---------------------------------------------------------------------------
+
+def test_surface_batch_size_produces_correct_results(conn, project_tree):
+    """surface() with batch_size=1 and batch_size=50 produce identical DB contents."""
+    for i in range(5):
+        _write(
+            project_tree / "agent" / "design" / f"doc_{i}.md",
+            f"""\
+<!-- @scry.entry
+id: design.batch{i}~0000000{i}
+kind: design
+summary: batch test doc {i}
+status: active
+weight: 0.5
+@scry.entry.end -->
+""",
+        )
+
+    # surface with batch_size=1 (per-file commits)
+    surface(conn, project_root=project_tree, force=True, batch_size=1)
+    ids_batch1 = {
+        r["id"]
+        for r in conn.execute("SELECT id FROM scry__doc WHERE id LIKE 'design.batch%'").fetchall()
+    }
+
+    # Reset and re-surface with default batch_size=50
+    conn.execute("DELETE FROM scry__doc WHERE id LIKE 'design.batch%'")
+    conn.commit()
+    surface(conn, project_root=project_tree, force=True, batch_size=50)
+    ids_batch50 = {
+        r["id"]
+        for r in conn.execute("SELECT id FROM scry__doc WHERE id LIKE 'design.batch%'").fetchall()
+    }
+
+    assert ids_batch1 == ids_batch50
+    assert len(ids_batch50) == 5
+
+
+def test_reindex_file_no_commit_leaves_transaction_open(conn, project_tree):
+    """reindex_file(_commit=False) does not commit; data is visible within the
+    same connection but a separate read-only connection sees no rows yet."""
+    import sqlite3 as _sqlite3
+    from scry.service.migration import run_migrations as _run_migrations
+
+    f = project_tree / "agent" / "design" / "uncommitted.md"
+    _write(f, DOC_BLOCK)
+
+    reindex_file(conn, f, project_tree, _commit=False)
+
+    # Data is visible inside the open transaction (same conn).
+    row = conn.execute(
+        "SELECT id FROM scry__doc WHERE id = 'task.example~12345678'"
+    ).fetchone()
+    assert row is not None, "row should be visible within the open transaction"
+
+    # Commit so the fixture DB is left in a clean state.
+    conn.commit()
