@@ -1,4 +1,8 @@
-"""scry_sink MCP tool — lower the index back to disk-only state."""
+"""scry_sink MCP tool — lower the index back to disk-only state.
+
+C4: The sink write operation is now routed through the daemon.
+Reads (get_counts for the elicitation prompt) remain direct.
+"""
 from __future__ import annotations
 
 import sqlite3
@@ -9,7 +13,7 @@ from pydantic import BaseModel
 from mcp.server.fastmcp import Context
 
 from scry.config import get_db
-from scry.service.sink import get_counts, sink
+from scry.service.sink import get_counts
 from scry.tools._common import serialize
 
 
@@ -32,42 +36,6 @@ def _elicitation_message(counts: dict[str, int]) -> str:
     )
 
 
-async def _run(
-    conn: sqlite3.Connection,
-    ctx: Any,
-    then_surface: bool,
-) -> str:
-    """Elicit confirmation then execute sink. Separated for testability."""
-    counts = get_counts(conn)
-    message = _elicitation_message(counts)
-
-    try:
-        result = await ctx.elicit(message, _SinkConfirmation)
-    except Exception as exc:
-        return serialize({
-            "status": "aborted",
-            "reason": f"elicitation unavailable: {exc}",
-            "counts": counts,
-        })
-
-    if result.action != "accept" or not result.data.proceed:
-        return serialize({
-            "status": "cancelled",
-            "reason": f"user {result.action}d",
-            "counts": counts,
-        })
-
-    sink_result = sink(conn, then_surface=then_surface)
-    response: dict[str, Any] = {"status": "ok", "cleared": sink_result["cleared"]}
-    if then_surface and "surface" in sink_result:
-        surface_result = sink_result["surface"]
-        response["reindexed"] = {
-            "files_scanned": surface_result["files_scanned"],
-            "markers_indexed": surface_result["markers_indexed"],
-        }
-    return serialize(response)
-
-
 async def scry_sink(ctx: Context, then_surface: bool = False) -> str:
     """Lower the index back to disk-only state. The DB forgets; the disk remembers.
 
@@ -87,8 +55,45 @@ async def scry_sink(ctx: Context, then_surface: bool = False) -> str:
 
     Returns JSON with pre-deletion counts and operation result.
     """
+    # Read counts directly (read-only; daemon not needed for reads).
     conn = get_db()
     try:
-        return await _run(conn, ctx, then_surface)
+        counts = get_counts(conn)
     finally:
         conn.close()
+
+    message = _elicitation_message(counts)
+
+    # Elicit confirmation.
+    try:
+        result = await ctx.elicit(message, _SinkConfirmation)
+    except Exception as exc:
+        return serialize({
+            "status": "aborted",
+            "reason": f"elicitation unavailable: {exc}",
+            "counts": counts,
+        })
+
+    if result.action != "accept" or not result.data.proceed:
+        return serialize({
+            "status": "cancelled",
+            "reason": f"user {result.action}d",
+            "counts": counts,
+        })
+
+    # Route the write through the daemon (C4: single-writer discipline).
+    try:
+        from scry.daemon.client import connect_or_spawn
+        client = connect_or_spawn()
+        sink_result = client.call("sink", {"then_surface": then_surface})
+    except Exception as exc:
+        return serialize({"status": "error", "error": str(exc)})
+
+    response: dict[str, Any] = {"status": "ok", "cleared": sink_result.get("cleared", {})}
+    if then_surface and "surface" in sink_result:
+        surface_result = sink_result["surface"]
+        response["reindexed"] = {
+            "files_scanned": surface_result["files_scanned"],
+            "markers_indexed": surface_result["markers_indexed"],
+        }
+    return serialize(response)

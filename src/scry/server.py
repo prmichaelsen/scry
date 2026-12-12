@@ -1,7 +1,12 @@
-"""MCP server boot: register tools, run migrations, start watcher, run."""
+"""MCP server boot: register tools, connect to daemon, run.
+
+C4: ScryWatcher is now owned exclusively by the daemon (DaemonServer).
+The MCP server calls connect_or_spawn() to ensure the daemon is running
+before the first client query.  Writes (surface, sink) are routed to
+the daemon via the socket; reads open project.db directly (read-only).
+"""
 from __future__ import annotations
 
-import atexit
 import sys
 import threading
 import time
@@ -10,8 +15,6 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from scry.config import BodyMode, MarkerMode, get_body_config, get_db_path, get_marker_mode, get_project_root
-from scry.service.migration import run_migrations
-from scry.service.watcher import ScryWatcher
 from scry.tools import register_tools
 
 
@@ -141,26 +144,22 @@ def run_server() -> None:
     # the server is pointed at a project that never ran `scry init`.
     _ensure_scry_gitignore(get_scry_dir())
 
-    # Run migrations and start the watcher in a background thread so
-    # mcp.run() can accept connections immediately.  Under burst wake
-    # load, run_migrations() can hold a 30-second SQLite exclusive lock
-    # (executescript DDL) that exactly matches Claude Code's MCP connect
-    # timeout, causing "scry: failed" on startup.  Moving the work off
-    # the main thread lets the MCP handshake succeed while the DB
-    # initialises.  For already-healthy DBs the background work
-    # completes in milliseconds; for fresh installs or contended DBs the
-    # MCP server stays reachable instead of timing out.
     _project_root = get_project_root()
     _db_path = get_db_path()
 
     def _startup_work() -> None:
+        """C4: Connect-or-spawn daemon in a background thread.
+
+        The MCP server no longer starts ScryWatcher or runs migrations
+        directly.  The daemon owns the writer thread, the watcher, and
+        the write connection.  connect_or_spawn() ensures the daemon is
+        up before the first client write; reads open the DB directly.
+        """
         try:
-            run_migrations()
-            watcher = ScryWatcher(_project_root, _db_path)
-            watcher.start()
-            atexit.register(watcher.stop)
-            # Start the rebuild-flag watcher: detects when surface(rebuild=True)
-            # has swapped in a new DB, clears the flag, and logs the event.
+            from scry.daemon.client import connect_or_spawn
+            connect_or_spawn(_project_root)
+            # Start the rebuild-flag watcher: detects when the daemon's
+            # surface(rebuild=True) swaps in a new DB, clears the flag.
             threading.Thread(
                 target=_rebuild_flag_watcher,
                 args=(_db_path,),

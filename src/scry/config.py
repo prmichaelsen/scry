@@ -1,6 +1,7 @@
 """Configuration: project root detection, DB path, connection factory."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import tomllib
 from dataclasses import dataclass, field
@@ -13,6 +14,10 @@ BINARY_SNIFF_BYTES = 512
 
 
 def get_project_root(start: Path | None = None) -> Path:
+    # Allow explicit override via env var (used by spawned daemon process).
+    env_root = os.environ.get("SCRY_PROJECT_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
     p = (start or Path.cwd()).resolve()
     while p != p.parent:
         if (p / ".scry").is_dir():
@@ -145,6 +150,29 @@ def get_db(db_path: Path | None = None) -> sqlite3.Connection:
     # observed worst case without masking actual errors.
     conn = sqlite3.connect(str(path), timeout=30)
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_db_readonly(db_path: Path | None = None) -> sqlite3.Connection:
+    """Open project.db in read-only WAL mode (A2 §2.3 direct-reads).
+
+    MCP-server-side queries use this function; only the daemon uses
+    get_db() for write connections.  A read-only connection never
+    contends with the daemon's write lock.
+
+    Returns a regular read-write connection when the DB file does not
+    yet exist (daemon hasn't initialised it) so queries degrade
+    gracefully instead of crashing.
+    """
+    path = db_path or get_db_path()
+    if not path.exists():
+        # DB not yet created by the daemon; fall back to read-write so
+        # the connection factory doesn't raise on a fresh project.
+        return get_db(db_path)
+    uri = f"file:{path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30)
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.row_factory = sqlite3.Row
     return conn

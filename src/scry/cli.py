@@ -22,6 +22,68 @@ def _cmd_serve() -> int:
     return 0
 
 
+def _cmd_serve_daemon() -> int:
+    """Run the scry daemon in the foreground (called by spawned subprocess)."""
+    from scry.daemon.server import DaemonServer
+    server = DaemonServer()
+    try:
+        server.start()
+    except RuntimeError as exc:
+        print(f"scry daemon: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_daemon_start() -> int:
+    """Spawn the daemon in the background (idempotent)."""
+    from scry.daemon.client import connect_or_spawn
+    try:
+        client = connect_or_spawn()
+        info = client.ping()
+        print(f"daemon up (pid {info.get('pid')}, v{info.get('version')})")
+    except Exception as exc:
+        print(f"daemon failed to start: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_daemon_stop() -> int:
+    """Send SIGTERM to the daemon process."""
+    import signal as _signal
+    from scry.daemon.client import get_daemon_lock_path
+    from scry.config import get_project_root
+    lock_path = get_daemon_lock_path(get_project_root())
+    if not lock_path.exists():
+        print("daemon not running (no lock file)")
+        return 0
+    try:
+        pid = int(lock_path.read_text().strip())
+    except (OSError, ValueError) as exc:
+        print(f"could not read daemon pid: {exc}", file=sys.stderr)
+        return 1
+    try:
+        import os as _os
+        _os.kill(pid, _signal.SIGTERM)
+        print(f"sent SIGTERM to daemon pid {pid}")
+    except (ProcessLookupError, PermissionError) as exc:
+        print(f"could not stop daemon: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_daemon_ping() -> int:
+    """Check if the daemon is running and print version/pid."""
+    from scry.daemon.client import connect_or_spawn
+    try:
+        client = connect_or_spawn()
+        info = client.ping()
+        print(f"daemon up (pid {info.get('pid')}, v{info.get('version')})")
+    except Exception as exc:
+        print(f"daemon not reachable: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 _LOCAL_GITIGNORE = """\
 # scry runtime + cache — fully reconstructable from disk, do not commit.
 data/
@@ -203,11 +265,32 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sub.add_parser("serve", help="Run the MCP server (default if no subcommand given).")
+
+    # Daemon management
+    sub.add_parser("serve-daemon", help="Run the scry daemon in the foreground (internal use).")
+    p_daemon = sub.add_parser("daemon", help="Manage the scry daemon.")
+    daemon_sub = p_daemon.add_subparsers(dest="daemon_command")
+    daemon_sub.add_parser("start", help="Spawn daemon in background and wait until ready.")
+    daemon_sub.add_parser("stop", help="Stop the running daemon.")
+    daemon_sub.add_parser("ping", help="Check if daemon is running.")
+
     sub.add_parser("version", help="Print the package version.")
 
     args = parser.parse_args(argv)
     if args.command is None or args.command == "serve":
         return _cmd_serve()
+    if args.command == "serve-daemon":
+        return _cmd_serve_daemon()
+    if args.command == "daemon":
+        dc = getattr(args, "daemon_command", None)
+        if dc == "start":
+            return _cmd_daemon_start()
+        if dc == "stop":
+            return _cmd_daemon_stop()
+        if dc == "ping":
+            return _cmd_daemon_ping()
+        p_daemon.print_help()
+        return 2
     if args.command == "init":
         return _cmd_init(args)
     if args.command == "surface":

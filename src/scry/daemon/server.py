@@ -1,0 +1,289 @@
+"""scry shared-daemon server — DaemonServer (A1 + A2).
+
+Exactly one daemon per project.  On start:
+  1. Acquire fcntl.flock(LOCK_EX|LOCK_NB) on daemon.lock (A1 §2.2).
+     Kernel releases the lock automatically when the process dies, so
+     kill -9 leaves no stale lock.
+  2. Run migrations (creates project.db if absent).
+  3. Catch-up scan: index any files changed while the daemon was down
+     before accepting client connections (A1 §2.1 / FR12).
+  4. Start ScryWatcher (owns live-indexing; C4).
+  5. Open the write connection (single write connection per project).
+  6. Listen on .scry/runtime/daemon.sock for client requests.
+
+Supported methods (all via Unix-socket JSON protocol):
+  ping    → {version, pid}
+  surface → runs service.surface.surface() with write conn
+  sink    → runs service.sink.sink() with write conn
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from scry import __version__
+from scry.config import get_db, get_db_path, get_project_root
+from scry.daemon.client import get_daemon_lock_path, get_daemon_sock_path
+from scry.service.migration import run_migrations
+from scry.service.watcher import ScryWatcher
+
+
+class DaemonServer:
+    """The scry daemon process.  Run via `scry serve-daemon`.
+
+    Not re-entrant; create one instance per process.
+    """
+
+    def __init__(
+        self,
+        project_root: Path | None = None,
+        db_path: Path | None = None,
+    ) -> None:
+        self._project_root = project_root or get_project_root()
+        self._db_path = db_path or get_db_path(self._project_root)
+        self._sock_path = get_daemon_sock_path(self._project_root)
+        self._lock_path = get_daemon_lock_path(self._project_root)
+
+        self._lock_fd: "int | None" = None
+        self._write_conn = None
+        self._watcher: ScryWatcher | None = None
+        self._server_sock: socket.socket | None = None
+        self._stopped = False
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Acquire lock, migrate, catch-up scan, start watcher, serve."""
+        self._acquire_lock()
+
+        # Migrations first so DB file exists before catch-up scan.
+        run_migrations(db_path=self._db_path)
+
+        # Catch-up scan: index files changed while daemon was down.
+        # This runs synchronously before we accept any client connections
+        # so clients always see a consistent index.
+        self._catch_up_scan()
+
+        # Open write connection (single write conn for the daemon lifetime).
+        self._write_conn = get_db(self._db_path)
+
+        # Start watcher AFTER catch-up scan (avoid double-indexing).
+        self._watcher = ScryWatcher(
+            project_root=self._project_root,
+            db_path=self._db_path,
+        )
+        # run_cold_scan=False: catch-up already ran above.
+        self._watcher.start(run_cold_scan=False)
+
+        # Register signal handlers for clean shutdown.
+        signal.signal(signal.SIGTERM, self._handle_signal)
+        signal.signal(signal.SIGINT, self._handle_signal)
+
+        # Serve (blocks until stop() is called).
+        self._serve()
+
+    def stop(self) -> None:
+        """Clean shutdown: stop watcher, close conns, release lock."""
+        if self._stopped:
+            return
+        self._stopped = True
+
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher = None
+
+        if self._write_conn is not None:
+            try:
+                self._write_conn.close()
+            except Exception:
+                pass
+            self._write_conn = None
+
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except Exception:
+                pass
+            self._server_sock = None
+
+        # Remove socket file.
+        try:
+            self._sock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        # Release flock (also released automatically by OS on process exit).
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                os.close(self._lock_fd)
+            except Exception:
+                pass
+            self._lock_fd = None
+
+    # ------------------------------------------------------------------
+    # Private: lock acquisition
+    # ------------------------------------------------------------------
+
+    def _acquire_lock(self) -> None:
+        """fcntl.flock(LOCK_EX | LOCK_NB) — fails fast if already held."""
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_WRONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except IOError:
+            os.close(fd)
+            raise RuntimeError(
+                f"Another scry daemon is already running for this project "
+                f"(lock: {self._lock_path}). "
+                "Use `scry daemon stop` to stop the existing daemon."
+            )
+        # Write PID for diagnostics (not used for stale-pid detection
+        # — the flock is the authoritative lock).
+        os.write(fd, str(os.getpid()).encode())
+        os.fsync(fd)
+        self._lock_fd = fd
+
+    # ------------------------------------------------------------------
+    # Private: catch-up scan
+    # ------------------------------------------------------------------
+
+    def _catch_up_scan(self) -> None:
+        """Index all files changed while the daemon was down (FR12).
+
+        Uses a fresh connection so it doesn't interfere with the write
+        connection opened later.
+        """
+        from scry.service.surface import surface
+        conn = get_db(self._db_path)
+        try:
+            result = surface(conn, force=False)
+            indexed = result.get("markers_indexed", 0)
+            scanned = result.get("files_scanned", 0)
+            if scanned > 0:
+                print(
+                    f"[scry daemon] catch-up scan: {scanned} files, "
+                    f"{indexed} markers indexed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            print(
+                f"[scry daemon] catch-up scan failed (non-fatal): {exc}",
+                file=sys.stderr,
+            )
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Private: Unix socket server
+    # ------------------------------------------------------------------
+
+    def _serve(self) -> None:
+        """Accept connections on the Unix socket and handle requests."""
+        self._sock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Remove stale socket file (left by an unclean shutdown).
+        try:
+            self._sock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server_sock.bind(str(self._sock_path))
+        self._server_sock.listen(16)
+        self._server_sock.settimeout(1.0)  # so we can check _stopped periodically
+
+        print(
+            f"[scry daemon] listening on {self._sock_path} (pid {os.getpid()})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        while not self._stopped:
+            try:
+                client_sock, _ = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            # Handle each client in a thread to avoid blocking the server.
+            t = threading.Thread(
+                target=self._handle_client,
+                args=(client_sock,),
+                daemon=True,
+            )
+            t.start()
+
+    def _handle_client(self, client_sock: socket.socket) -> None:
+        """Read one request, dispatch, write one response."""
+        try:
+            data = b""
+            with client_sock:
+                client_sock.settimeout(30.0)
+                while b"\n" not in data:
+                    chunk = client_sock.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                line = data.split(b"\n", 1)[0].decode()
+                request = json.loads(line)
+                response = self._dispatch(request)
+                client_sock.sendall((json.dumps(response) + "\n").encode())
+        except Exception as exc:
+            try:
+                resp = json.dumps({"ok": False, "error": str(exc)}) + "\n"
+                client_sock.sendall(resp.encode())
+            except Exception:
+                pass
+
+    def _dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
+        method = request.get("method", "")
+        params = request.get("params") or {}
+        try:
+            if method == "ping":
+                return {"ok": True, "result": {"version": __version__, "pid": os.getpid()}}
+
+            elif method == "surface":
+                from scry.service.surface import surface
+                result = surface(
+                    self._write_conn,
+                    force=params.get("force", False),
+                    path=params.get("path"),
+                )
+                return {"ok": True, "result": result}
+
+            elif method == "sink":
+                from scry.service.sink import sink
+                result = sink(
+                    self._write_conn,
+                    then_surface=params.get("then_surface", False),
+                    project_root=self._project_root,
+                )
+                return {"ok": True, "result": result}
+
+            else:
+                return {"ok": False, "error": f"unknown method: {method!r}"}
+
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # Signal handlers
+    # ------------------------------------------------------------------
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        print(
+            f"[scry daemon] received signal {signum}, shutting down",
+            file=sys.stderr,
+        )
+        self.stop()
+        sys.exit(0)

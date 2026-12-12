@@ -1,8 +1,10 @@
-"""scry_surface MCP tool — batch reindex from disk."""
+"""scry_surface MCP tool — batch reindex from disk.
+
+C4: Surface is now executed by the daemon (owns the write connection).
+The tool sends a "surface" request to the daemon via the Unix socket.
+"""
 from __future__ import annotations
 
-from scry.config import get_db
-from scry.service.surface import surface
 from scry.tools._common import serialize
 
 
@@ -32,11 +34,10 @@ async def scry_surface(force: bool = False, path: str | None = None) -> str:
     Returns JSON with counts per marker type, any warnings, and a scope field
     echoing the path argument (null for a full walk).
     """
-    conn = get_db()
     try:
-        try:
-            return serialize(surface(conn, force=force, path=path))
-        except ValueError as exc:
-            return serialize({"error": str(exc), "scope": path})
-    finally:
-        conn.close()
+        from scry.daemon.client import connect_or_spawn
+        client = connect_or_spawn()
+        result = client.call("surface", {"force": force, "path": path})
+        return serialize(result)
+    except Exception as exc:
+        return serialize({"error": str(exc), "scope": path})

@@ -1,0 +1,319 @@
+"""Daemon acceptance tests (v0.23.0).
+
+Acceptance criteria:
+  AC1  Three `scry serve` processes on one repo share one daemon.
+       Only the daemon holds the write lock (flock); show this with a test.
+  AC2  kill -9 on the daemon leaves no stale lock — the next client can
+       spawn a fresh daemon.
+  AC3  A file edited while the daemon is down is indexed by the catch-up
+       scan on the next start.
+  AC4  Existing tests still pass (checked by the full suite; not repeated).
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from scry.service.migration import run_migrations
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_project(tmp_path: Path) -> Path:
+    """Scaffold a minimal .scry project, pre-migrated."""
+    project = tmp_path / "project"
+    project.mkdir()
+    scry_dir = project / ".scry"
+    (scry_dir / "data").mkdir(parents=True)
+    (scry_dir / "runtime").mkdir(parents=True)
+    # Pre-apply schema so the daemon doesn't have to wait on it.
+    import sqlite3
+    conn = sqlite3.connect(str(scry_dir / "data" / "project.db"))
+    conn.row_factory = sqlite3.Row
+    run_migrations(conn=conn)
+    conn.close()
+    return project
+
+
+def _start_daemon(project: Path) -> subprocess.Popen:
+    """Launch `scry serve-daemon` in the foreground (subprocess)."""
+    env = os.environ.copy()
+    env["SCRY_PROJECT_ROOT"] = str(project)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "scry", "serve-daemon"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return proc
+
+
+def _wait_for_sock(sock_path: Path, timeout: float = 8.0) -> bool:
+    """Return True when the socket file appears and answers ping."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if sock_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    s.sendall(b'{"method": "ping", "params": {}}\n')
+                    data = b""
+                    s.settimeout(2.0)
+                    while b"\n" not in data:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    resp = json.loads(data.split(b"\n")[0])
+                    if resp.get("ok"):
+                        return True
+            except Exception:
+                pass
+        time.sleep(0.05)
+    return False
+
+
+def _daemon_call(sock_path: Path, method: str, params: dict | None = None) -> dict:
+    req = json.dumps({"method": method, "params": params or {}}) + "\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(str(sock_path))
+        s.sendall(req.encode())
+        data = b""
+        s.settimeout(10.0)
+        while b"\n" not in data:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.split(b"\n")[0])
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+class TestDaemonLifecycle:
+    def test_daemon_starts_and_answers_ping(self, tmp_path: Path) -> None:
+        """Daemon starts, creates socket, responds to ping."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+        lock_path = project / ".scry" / "runtime" / "daemon.lock"
+        proc = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path), "daemon socket never answered"
+            resp = _daemon_call(sock_path, "ping")
+            assert resp["ok"] is True
+            assert "version" in resp["result"]
+            assert "pid" in resp["result"]
+            # Lock file must exist and contain the daemon's PID.
+            assert lock_path.exists()
+            pid_in_file = int(lock_path.read_text().strip())
+            assert pid_in_file == resp["result"]["pid"]
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+class TestSingleWriter:
+    """AC1: Only the daemon holds the write lock; second daemon can't start."""
+
+    def test_second_daemon_fails_to_start(self, tmp_path: Path) -> None:
+        """A second daemon on the same project must fail because flock is held."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+        proc1 = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path), "first daemon never answered"
+
+            # Try to start a second daemon on the same project.
+            env = os.environ.copy()
+            env["SCRY_PROJECT_ROOT"] = str(project)
+            proc2 = subprocess.Popen(
+                [sys.executable, "-m", "scry", "serve-daemon"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                # Second daemon should exit quickly (non-zero) because flock fails.
+                rc = proc2.wait(timeout=5)
+                assert rc != 0, "second daemon should have exited with non-zero status"
+                stderr = proc2.stderr.read().decode()
+                assert "daemon" in stderr.lower() or "lock" in stderr.lower() or "running" in stderr.lower(), (
+                    f"expected lock-conflict message, got: {stderr!r}"
+                )
+            finally:
+                if proc2.poll() is None:
+                    proc2.kill()
+                    proc2.wait()
+        finally:
+            proc1.terminate()
+            proc1.wait(timeout=5)
+
+    def test_flock_held_by_daemon_blocks_non_daemon(self, tmp_path: Path) -> None:
+        """While the daemon is running, fcntl.flock(LOCK_EX|LOCK_NB) must
+        raise IOError in another process — proving only the daemon can hold
+        the write lock."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+        lock_path = project / ".scry" / "runtime" / "daemon.lock"
+        proc = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path), "daemon never answered"
+
+            # Try to acquire the flock in THIS process (simulating an MCP client).
+            fd = os.open(str(lock_path), os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # If we got here, the daemon is NOT holding the lock — fail.
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    pytest.fail("non-daemon process acquired write lock — daemon not holding it")
+                except IOError:
+                    pass  # Expected: lock is held by daemon
+            finally:
+                os.close(fd)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+class TestKillNoStaleLock:
+    """AC2: kill -9 leaves no stale lock; next daemon starts cleanly."""
+
+    def test_kill9_then_respawn(self, tmp_path: Path) -> None:
+        """After kill -9, the next daemon spawns successfully."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+
+        # Start and kill daemon.
+        proc = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path), "daemon never answered"
+            daemon_pid = int(sock_path.parent.joinpath("daemon.lock").read_text().strip())
+        finally:
+            # kill -9: no SIGTERM, no cleanup handler runs.
+            proc.kill()
+            proc.wait(timeout=5)
+
+        # Short wait for OS to clean up the process.
+        time.sleep(0.2)
+
+        # Socket file may linger; lock file may linger.
+        # DaemonServer._acquire_lock uses flock which the kernel releases
+        # on process death, so a new daemon must be able to start.
+        proc2 = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path, timeout=10), (
+                "daemon did not respawn after kill -9 — stale flock?"
+            )
+            resp = _daemon_call(sock_path, "ping")
+            assert resp["ok"] is True
+            new_pid = resp["result"]["pid"]
+            assert new_pid != daemon_pid, "PID should have changed after respawn"
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)
+
+
+class TestCatchUpScan:
+    """AC3: A file written while the daemon is down is indexed on next start."""
+
+    def test_catchup_indexes_file_written_while_down(self, tmp_path: Path) -> None:
+        """Write a file with a @scry.entry marker while daemon is stopped,
+        then restart the daemon and verify the marker is indexed."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+
+        # Start daemon to initialize the project, then stop it.
+        proc = _start_daemon(project)
+        assert _wait_for_sock(sock_path), "initial daemon never answered"
+        proc.terminate()
+        proc.wait(timeout=5)
+
+        # Write a marker file while daemon is down.
+        marker_file = project / "agent" / "docs" / "test-catchup.md"
+        marker_file.parent.mkdir(parents=True, exist_ok=True)
+        marker_file.write_text(
+            "<!-- @scry.entry\n"
+            "id: task.catchup-test~deadbeef\n"
+            "kind: task\n"
+            "summary: catch-up scan test marker\n"
+            "status: draft\n"
+            "weight: 0.5\n"
+            "@scry.entry.end -->\n"
+            "# Catch-up test\n",
+            encoding="utf-8",
+        )
+
+        # Restart daemon — catch-up scan should index the new file.
+        proc2 = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path, timeout=15), "daemon did not restart"
+            # Allow a moment for catch-up scan to complete.
+            time.sleep(1.0)
+
+            # Query the DB directly to verify the marker was indexed.
+            import sqlite3
+            db_path = project / ".scry" / "data" / "project.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT id FROM scry__doc WHERE id = ?",
+                ("task.catchup-test~deadbeef",),
+            ).fetchone()
+            conn.close()
+            assert row is not None, (
+                "task.catchup-test~deadbeef not indexed after catch-up scan — "
+                "daemon did not scan files written while it was down"
+            )
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)
+
+
+class TestDaemonClient:
+    """DaemonClient.connect_or_spawn works without a running daemon."""
+
+    def test_connect_or_spawn_starts_daemon(self, tmp_path: Path) -> None:
+        """connect_or_spawn() spawns and returns a connected client."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+
+        from scry.daemon.client import DaemonClient, connect_or_spawn
+
+        # No daemon running yet.
+        assert not sock_path.exists()
+
+        client = connect_or_spawn(project_root=project)
+        try:
+            assert isinstance(client, DaemonClient)
+            info = client.ping()
+            assert "version" in info
+            assert "pid" in info
+        finally:
+            # Stop the spawned daemon.
+            pid = info.get("pid")
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            # Wait for socket to disappear.
+            deadline = time.monotonic() + 5
+            while sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)

@@ -4,6 +4,45 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-12
+
+### Added
+
+- **Shared daemon (A1+C4).** A single `scry serve-daemon` process
+  per project holds `fcntl.flock(LOCK_EX|LOCK_NB)` on
+  `.scry/runtime/daemon.lock`. Multiple `scry serve` (MCP) processes
+  connect to the daemon via `.scry/runtime/daemon.sock` and share
+  one write connection. The flock is kernel-released on process death
+  — no stale lock after `kill -9`.
+
+- **Catch-up scan on daemon start (FR12).** Before accepting client
+  connections, the daemon runs a full `surface()` pass to index any
+  files changed while it was down.
+
+- **C4: watcher cutover.** `ScryWatcher` is now owned exclusively by
+  the daemon. MCP server processes no longer start their own watcher
+  — they call `connect_or_spawn()` which spawns the daemon (and its
+  watcher) if not already running.
+
+- **Direct reads (A2 §2.3).** MCP clients open `project.db` read-only
+  in WAL mode directly (`get_db_readonly()`). Write operations (surface,
+  sink) are routed to the daemon via the Unix socket.
+
+- **`scry daemon start/stop/ping` CLI.** New subcommands for daemon
+  lifecycle management.
+
+- **`SCRY_PROJECT_ROOT` env override.** `get_project_root()` now
+  honours this env var so the daemon subprocess can be pointed at the
+  right project without filesystem traversal.
+
+236/236 tests pass (230 existing + 6 new daemon acceptance tests).
+
+## [0.22.2] - 2026-12-11
+
+### Added
+
+- **`body_mode` config, `.scryignore`, per-marker scopes.**
+
 ## [0.22.1] - 2026-12-11
 
 ### Changed
