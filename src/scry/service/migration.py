@@ -13,6 +13,36 @@ from pathlib import Path
 from scry.config import get_db
 
 
+def _ensure_link_table(c: sqlite3.Connection) -> None:
+    """Add the scry__link table to existing DBs (introduced in v0.26.0).
+
+    Reverse-lookup table: source_path → (target_id, raw_target, link_text,
+    line_no).  Populated by reindex_file; queried by the link checker.
+    Safe to call on every startup — CREATE TABLE IF NOT EXISTS is idempotent.
+    """
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS scry__link (
+            id           INTEGER PRIMARY KEY,
+            source_path  TEXT NOT NULL,
+            target_id    TEXT NOT NULL,
+            raw_target   TEXT NOT NULL,
+            link_text    TEXT NOT NULL,
+            line_no      INTEGER,
+            updated_at   TEXT NOT NULL,
+            UNIQUE(source_path, target_id, raw_target)
+        )
+    """)
+    c.execute("""
+        CREATE INDEX IF NOT EXISTS scry__link_target_idx
+        ON scry__link(target_id)
+    """)
+    c.execute("""
+        CREATE INDEX IF NOT EXISTS scry__link_source_idx
+        ON scry__link(source_path)
+    """)
+    c.commit()
+
+
 def _ensure_extras_column(c: sqlite3.Connection) -> None:
     """Add the scry__doc.extras column to existing DBs.
 
@@ -63,6 +93,7 @@ def run_migrations(db_path: Path | None = None, conn: sqlite3.Connection | None 
         c.executescript(sql)
         _ensure_extras_column(c)
         _cleanup_legacy_triggers(c)
+        _ensure_link_table(c)
         c.commit()
     finally:
         if own_conn:

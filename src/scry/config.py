@@ -138,6 +138,91 @@ def get_marker_scopes(project_root: Path | None = None) -> MarkerScopes:
     )
 
 
+# ---------------------------------------------------------------------------
+# Link fix config
+# ---------------------------------------------------------------------------
+
+LinkFixMode = Literal["off", "lint", "auto"]
+
+_VALID_LINK_FIX_MODES: frozenset[str] = frozenset({"off", "lint", "auto"})
+
+
+@dataclass
+class LinkFixConfig:
+    """Config for Markdown link checking and auto-fixing."""
+
+    mode: LinkFixMode = "lint"
+    skip_uncommitted: bool = False
+    scope: ScopeGlobs = field(default_factory=ScopeGlobs)
+    # When non-None, the config had an error; this is the message to record.
+    config_error: str | None = None
+
+
+def get_link_fix_config(project_root: Path | None = None) -> LinkFixConfig:
+    """Read link_fix_mode and [scope.link_fix] from config.toml.
+
+    Default mode is 'lint'.  A missing config file or unknown mode value
+    produces a ``config_error`` on the returned object; the caller is
+    responsible for recording that as a ``scry__warning`` row.
+    """
+    data = _load_config_toml(project_root)
+    # Detect TOML parse failure (returned as {}) only when file exists
+    config_path = get_scry_dir(project_root) / "config.toml"
+    toml_parse_error: str | None = None
+    if config_path.is_file():
+        try:
+            import tomllib as _tomllib
+            _tomllib.loads(config_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            toml_parse_error = f"config.toml parse error: {exc}"
+
+    if toml_parse_error:
+        return LinkFixConfig(mode="lint", config_error=toml_parse_error)
+
+    # Accept link_fix_mode at both top-level and under [link_fix] table
+    link_fix_data = data.get("link_fix", {})
+    raw_mode = data.get("link_fix_mode", link_fix_data.get("mode", "lint"))
+    config_error: str | None = None
+    if raw_mode not in _VALID_LINK_FIX_MODES:
+        config_error = (
+            f"unknown link_fix_mode {raw_mode!r}; "
+            f"valid values: off, lint, auto; falling back to lint"
+        )
+        raw_mode = "lint"
+
+    skip_uncommitted = bool(link_fix_data.get("skip_uncommitted", False))
+    scope = _parse_scope_globs(data.get("scope", {}).get("link_fix", {}))
+
+    return LinkFixConfig(
+        mode=raw_mode,  # type: ignore[arg-type]
+        skip_uncommitted=skip_uncommitted,
+        scope=scope,
+        config_error=config_error,
+    )
+
+
+def _write_link_fix_config_error(
+    conn: "sqlite3.Connection",
+    message: str,
+    project_root: Path | None = None,
+) -> None:
+    """Write a link_fix_config_error warning to scry__warning (idempotent)."""
+    scry_dir = get_scry_dir(project_root)
+    config_path = str(scry_dir / "config.toml")
+    # Remove any prior config error warning for the same file first
+    conn.execute(
+        "DELETE FROM scry__warning WHERE kind = 'link_fix_config_error' AND file_path = ?",
+        (config_path,),
+    )
+    conn.execute(
+        """
+        INSERT INTO scry__warning(kind, marker_kind, marker_id, file_path, message)
+        VALUES ('link_fix_config_error', 'config', NULL, ?, ?)
+        """,
+        (config_path, message),
+    )
+
+
 def get_db(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)

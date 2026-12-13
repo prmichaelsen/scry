@@ -16,9 +16,12 @@ from scry.config import (
     BINARY_SNIFF_BYTES,
     EXCLUDED_DIRS,
     BodyConfig,
+    LinkFixConfig,
     MarkerScopes,
     ScopeGlobs,
+    _write_link_fix_config_error,
     get_body_config,
+    get_link_fix_config,
     get_marker_scopes,
     get_project_root,
 )
@@ -341,7 +344,12 @@ def _sync_relationships(conn: sqlite3.Connection, marker: DocMarker) -> list[str
 # upsert_doc
 # ---------------------------------------------------------------------------
 
-def upsert_doc(conn: sqlite3.Connection, marker: DocMarker, rel_path: str) -> None:
+def upsert_doc(
+    conn: sqlite3.Connection,
+    marker: DocMarker,
+    rel_path: str,
+    project_root: "Path | None" = None,
+) -> None:
     h = content_hash(marker.raw_body)
     row = conn.execute(
         "SELECT content_hash, current_path FROM scry__doc WHERE id = ?", (marker.id,)
@@ -373,6 +381,35 @@ def upsert_doc(conn: sqlite3.Connection, marker: DocMarker, rel_path: str) -> No
             ),
         )
     else:
+        old_path = row["current_path"]
+        if old_path is not None and old_path != rel_path:
+            # Distinguish a file move (old file gone) from a true duplicate
+            # (both files simultaneously claim the same ID).  Only the latter
+            # warrants a warning; a move is a legitimate path change.
+            old_still_exists = (
+                (project_root / old_path).is_file()
+                if project_root is not None
+                else False
+            )
+            if old_still_exists:
+                # Two files claim the same scry ID.  Record this so the
+                # link-checker can flag links as ambiguous.  Clear any stale
+                # record first to avoid accumulating rows.
+                conn.execute(
+                    "DELETE FROM scry__warning WHERE kind = 'duplicate_id' AND marker_id = ?",
+                    (marker.id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO scry__warning(kind, marker_kind, marker_id, file_path, message)
+                    VALUES ('duplicate_id', 'doc', ?, ?, ?)
+                    """,
+                    (
+                        marker.id,
+                        rel_path,
+                        f"id claimed by multiple files: {old_path} and {rel_path}",
+                    ),
+                )
         conn.execute(
             """
             UPDATE scry__doc SET kind = ?, summary = ?, rationale = ?, applies = ?,
@@ -610,6 +647,7 @@ def reindex_file(
     _commit: bool = True,
     _body_config: "BodyConfig | None" = None,
     _marker_scopes: "MarkerScopes | None" = None,
+    _link_fix_config: "LinkFixConfig | None" = None,
 ) -> ParseResult:
     """Parse a single file and upsert its markers.
 
@@ -648,7 +686,7 @@ def reindex_file(
 
     if index_entries:
         for d in parsed.docs:
-            upsert_doc(conn, d, rel_path)
+            upsert_doc(conn, d, rel_path, project_root=project_root)
 
     # The first doc in the file owns anchors and binds (when entries are indexed).
     first_doc_id: str | None = (
@@ -698,6 +736,34 @@ def reindex_file(
             upsert_bind(conn, bind, first_doc_id, rel_path)
 
     _record_warnings(conn, parsed, rel_path)
+
+    # -----------------------------------------------------------------
+    # Link extraction + lint (Trigger 1 from the link-fixer design).
+    # Runs only for Markdown files; skipped when link_fix_mode = "off".
+    # -----------------------------------------------------------------
+    if abs_path.suffix.lower() == ".md":
+        lf_cfg = _link_fix_config
+        if lf_cfg is None:
+            lf_cfg = get_link_fix_config(project_root)
+        if lf_cfg.config_error:
+            _write_link_fix_config_error(conn, lf_cfg.config_error, project_root)
+        if lf_cfg.mode != "off":
+            from scry.service.link_extract import extract_links
+            from scry.service.link_checker import check_links_for_file, upsert_links
+            links = extract_links(content)
+            upsert_links(conn, rel_path, links)
+            # Lint mode (and auto, which behaves as lint until Wake B):
+            # write warning rows; never touch files.
+            check_links_for_file(conn, rel_path, links, project_root)
+        else:
+            # mode = "off": clear any stale link rows and warnings for this file
+            conn.execute("DELETE FROM scry__link WHERE source_path = ?", (rel_path,))
+            conn.execute(
+                "DELETE FROM scry__warning WHERE file_path = ? AND kind IN "
+                "('stale_link', 'dangling_link', 'ambiguous_link')",
+                (rel_path,),
+            )
+
     if _commit:
         conn.commit()
     return parsed
@@ -729,6 +795,8 @@ def handle_file_deletion(conn: sqlite3.Connection, rel_path: str) -> None:
     conn.execute("DELETE FROM scry__warning WHERE file_path = ?", (rel_path,))
     # Hard-delete the file body row — it's derivable from disk; no value in orphan.
     conn.execute("DELETE FROM scry__file WHERE path = ?", (rel_path,))
+    # Hard-delete link rows where this file was the source.
+    conn.execute("DELETE FROM scry__link WHERE source_path = ?", (rel_path,))
     conn.commit()
 
 
@@ -750,6 +818,7 @@ def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
         conn.execute(f"DELETE FROM scry__bind WHERE source_doc_id IN ({placeholders})", tuple(doc_ids))
     conn.execute("DELETE FROM scry__warning WHERE file_path LIKE ?", (prefix + "%",))
     conn.execute("DELETE FROM scry__file WHERE path LIKE ?", (prefix + "%",))
+    conn.execute("DELETE FROM scry__link WHERE source_path LIKE ?", (prefix + "%",))
     conn.commit()
 
 
@@ -767,6 +836,7 @@ def surface(
     _rebuild_db_path: Path | None = None,
     _body_config: "BodyConfig | None" = None,
     _marker_scopes: "MarkerScopes | None" = None,
+    _link_fix_config: "LinkFixConfig | None" = None,
 ) -> dict[str, Any]:
     """Walk the project (or a scoped path), reindex files, then flag/cleanup missing rows.
 
@@ -804,9 +874,14 @@ def surface(
     """
     root = project_root or get_project_root()
 
-    # Load body/marker scope config once for this surface run.
+    # Load body/marker/link-fix scope config once for this surface run.
     body_cfg = _body_config if _body_config is not None else get_body_config(root)
     marker_scps = _marker_scopes if _marker_scopes is not None else get_marker_scopes(root)
+    lf_cfg = _link_fix_config if _link_fix_config is not None else get_link_fix_config(root)
+    # Emit config error once per surface run (not per file)
+    if lf_cfg.config_error:
+        _write_link_fix_config_error(conn, lf_cfg.config_error, root)
+        conn.commit()
 
     # Validate and resolve scoped path.
     scope_is_file: bool | None = None
@@ -910,6 +985,7 @@ def surface(
                 _commit=False,
                 _body_config=body_cfg,
                 _marker_scopes=marker_scps,
+                _link_fix_config=lf_cfg,
             )
             counts["markers_indexed"] += (
                 len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)

@@ -55,6 +55,37 @@ class LockFile:
 
 
 def _pid_alive(pid: int) -> bool:
+    """Return True if *pid* is a currently-running process.
+
+    On POSIX: uses ``os.kill(pid, 0)`` (signal 0 probes liveness without
+    sending a real signal).
+
+    On Windows: ``os.kill(pid, 0)`` raises ``SystemError`` (WinError 87)
+    on some Python versions.  Use OpenProcess / GetExitCodeProcess via
+    ctypes instead.  STILL_ACTIVE = 259 means the process is running.
+    (Fix based on upstream PR #1 by fiskema-cpu, 2026-06-16.)
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_INFORMATION = 0x0400
+            handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
+                PROCESS_QUERY_INFORMATION, False, pid
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ctypes.windll.kernel32.GetExitCodeProcess(  # type: ignore[attr-defined]
+                    handle, ctypes.byref(exit_code)
+                )
+                return exit_code.value == 259  # STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
     except (OSError, ProcessLookupError):

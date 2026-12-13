@@ -240,6 +240,40 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def _cmd_links_check(args: argparse.Namespace) -> int:
+    """scry links check [PATH...] — dry-run link check, prints findings."""
+    from scry.config import get_db_readonly, get_project_root
+    from scry.service.link_checker import check_all_links_dry
+
+    root = get_project_root()
+    conn = get_db_readonly()
+    try:
+        paths: "list[str] | None" = args.paths if args.paths else None
+        findings = check_all_links_dry(conn, root, paths)
+    finally:
+        conn.close()
+
+    for f in findings:
+        # Format: path:line:  KIND  [id] → ...
+        print(f"{f.source_path}:{f.line_no}: {f.kind:<10} {f.message}")
+
+    if findings:
+        stale = sum(1 for f in findings if f.kind == "STALE")
+        dangling = sum(1 for f in findings if f.kind == "DANGLING")
+        ambiguous = sum(1 for f in findings if f.kind == "AMBIGUOUS")
+        parts = []
+        if stale:
+            parts.append(f"{stale} stale")
+        if dangling:
+            parts.append(f"{dangling} dangling")
+        if ambiguous:
+            parts.append(f"{ambiguous} ambiguous")
+        print(f"\n{len(findings)} finding(s): {', '.join(parts)}", file=__import__('sys').stderr)
+        return 1
+
+    return 0
+
+
 def _cmd_version() -> int:
     print(__version__)
     return 0
@@ -323,6 +357,26 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("version", help="Print the package version.")
 
+    # links subcommand
+    p_links = sub.add_parser("links", help="Markdown link checking and fixing.")
+    links_sub = p_links.add_subparsers(dest="links_command")
+    p_links_check = links_sub.add_parser(
+        "check",
+        help=(
+            "Dry-run link check: print stale, dangling, and ambiguous links; "
+            "exit non-zero if any. Writes nothing."
+        ),
+    )
+    p_links_check.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help=(
+            "Project-root-relative file paths to check. "
+            "Without arguments, checks all indexed links."
+        ),
+    )
+
     args = parser.parse_args(argv)
     if args.command is None or args.command == "serve":
         return _cmd_serve()
@@ -351,6 +405,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_repair(args)
     if args.command == "version":
         return _cmd_version()
+    if args.command == "links":
+        lc = getattr(args, "links_command", None)
+        if lc == "check":
+            return _cmd_links_check(args)
+        p_links.print_help()
+        return 2
     parser.print_help()
     return 2
 

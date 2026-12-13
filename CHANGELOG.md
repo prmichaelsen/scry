@@ -4,6 +4,53 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-13
+
+### Added
+
+- **Markdown link detection (lint mode).** scry now extracts tracked
+  Markdown inline links — links whose text is a scry entry ID such as
+  `[spec.foo~1a2b3c4d](../spec/spec.foo~1a2b3c4d.md)` — and records
+  them in a new `scry__link` reverse-lookup table. On every file index
+  (watcher Trigger 1) scry checks those links against the index and
+  writes `scry__warning` rows for three new warning kinds:
+
+  - `stale_link` — link target path is out of date (the entry has
+    moved)
+  - `dangling_link` — link text names an ID not in the index
+  - `ambiguous_link` — two or more entries share the target ID
+
+  Links inside fenced code blocks and inline code spans are excluded.
+  Warning rows are cleared and re-written on each re-index; removing a
+  linked file clears its rows automatically.
+
+- **`scry links check [PATH...]` CLI command.** Dry-run link check:
+  prints findings and exits non-zero if any. Writes nothing to the DB.
+  Without `PATH` arguments, checks all links recorded in `scry__link`.
+  With one or more project-root-relative paths, extracts and checks
+  links from those files only. Suitable for CI and pre-commit hooks.
+
+- **`link_fix_mode` config key.** `.scry/config.toml` now accepts
+  `link_fix_mode = "off" | "lint" | "auto"` (default `"lint"`) under
+  a `[link_fix]` table or as a top-level key. `"off"` disables link
+  checking entirely. `"auto"` is accepted and stored but behaves as
+  `"lint"` in this release (auto-rewriting comes in a later release).
+  `[scope.link_fix]` include/exclude globs are parsed (not yet enforced
+  in this release). A bad config value records a
+  `link_fix_config_error` warning and falls back to `"lint"`.
+
+- **`scry__link` table** (migration applied automatically on startup).
+  Schema: `source_path, target_id, raw_target, link_text, line_no,
+  updated_at`, with a `UNIQUE(source_path, target_id, raw_target)`
+  constraint. Indexed on `target_id` for efficient reverse lookup.
+
+- **Windows `_pid_alive` fix.** `os.kill(pid, 0)` raises
+  `SystemError` (WinError 87) on some Python 3.11 / Windows builds.
+  The watcher's liveness probe now uses `OpenProcess` /
+  `GetExitCodeProcess` via ctypes on Windows and falls back to the
+  POSIX `os.kill` path on non-Windows platforms. Credit and thanks to
+  `fiskema-cpu` for the original report and patch (PR #1, 2026-06-16).
+
 ## [0.25.0] - 2026-12-13
 
 ### Changed
