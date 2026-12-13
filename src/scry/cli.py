@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from scry import __version__
+from scry.discipline import SCRY_MD
 
 
 def _cmd_serve() -> int:
@@ -110,6 +111,17 @@ def _ensure_scry_gitignore(
         created.append(str(local_gi.relative_to(target)))
 
 
+def _write_scry_md(scry_dir: Path, target: Path, created: list[str], preserved: list[str]) -> None:
+    """Write .scry/SCRY.md from the canonical discipline text (always regenerated)."""
+    scry_md_path = scry_dir / "SCRY.md"
+    new_content = SCRY_MD
+    if scry_md_path.exists() and scry_md_path.read_text(encoding="utf-8") == new_content:
+        preserved.append(".scry/SCRY.md")
+    else:
+        scry_md_path.write_text(new_content, encoding="utf-8")
+        created.append(".scry/SCRY.md")
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path).resolve()
     target.mkdir(parents=True, exist_ok=True)
@@ -132,6 +144,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     ensure_dir(scry_dir / "scripts")
 
     _ensure_scry_gitignore(scry_dir, target, created, preserved)
+    _write_scry_md(scry_dir, target, created, preserved)
 
     print(f"Initialized scry in {target}")
     if created:
@@ -152,6 +165,34 @@ def _cmd_init(args: argparse.Namespace) -> int:
             "scry": {"command": "scry"}
         }
     }, indent=2))
+
+    # Offer to append @.scry/SCRY.md to CLAUDE.md
+    claude_md = target / "CLAUDE.md"
+    if claude_md.exists():
+        existing = claude_md.read_text(encoding="utf-8")
+        if "@.scry/SCRY.md" in existing:
+            print("CLAUDE.md already includes @.scry/SCRY.md — no change needed.")
+        else:
+            should_append = getattr(args, "yes", False)
+            if not should_append and sys.stdin.isatty():
+                print("CLAUDE.md found. Append `@.scry/SCRY.md` to load scry's")
+                print("operating discipline into every agent session? [y/N] ", end="", flush=True)
+                reply = sys.stdin.readline().strip().lower()
+                should_append = reply == "y"
+            if should_append:
+                suffix = "" if existing.endswith("\n") else "\n"
+                claude_md.write_text(existing + suffix + "\n@.scry/SCRY.md\n", encoding="utf-8")
+                print("  Appended @.scry/SCRY.md to CLAUDE.md.")
+            else:
+                print()
+                print("To load scry's operating discipline into every agent session,")
+                print("add this line to your CLAUDE.md:")
+                print("  @.scry/SCRY.md")
+    else:
+        print("No CLAUDE.md found. To load scry's operating discipline into")
+        print("every agent session, add this to your agent instructions file:")
+        print("  @.scry/SCRY.md")
+
     return 0
 
 
@@ -214,6 +255,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_init = sub.add_parser("init", help="Scaffold a .scry/ dir in the current project.")
     p_init.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
+    p_init.add_argument(
+        "--yes", "-y",
+        action="store_true",
+        default=False,
+        help="Non-interactive: auto-append @.scry/SCRY.md to CLAUDE.md if present.",
+    )
 
     p_surface = sub.add_parser("surface", help="One-shot batch reindex of the project tree.")
     p_surface.add_argument(

@@ -4,6 +4,30 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-13
+
+### Added
+
+- **`scry init` writes `.scry/SCRY.md`.** Every `scry init` run now
+  generates `.scry/SCRY.md` from the canonical operating-discipline text.
+  The file is regenerated on each run so a fresh clone can restore it
+  without any extra step (run `scry init` to get it back). The file is
+  committable — the local `.gitignore` only excludes `data/` and
+  `runtime/`.
+
+- **`scry init --yes` / `scry init -y` appends `@.scry/SCRY.md` to
+  `CLAUDE.md`.** When `CLAUDE.md` is present and `--yes` is passed,
+  `scry init` appends the include line automatically. Without `--yes`,
+  if running in an interactive terminal, `scry init` asks before
+  appending. Without `--yes` and not in a terminal (CI), it prints
+  instructions and skips.
+
+- **`src/scry/discipline.py`** — new module exporting `SCRY_MD: str`,
+  the canonical operating-discipline text. Contains a quick-start
+  checklist at the top (orient with scry_sql, scry for lessons, mint
+  markers), plus the full Scry as memory substrate, Marker fields are
+  ranking, and Where agent docs go sections.
+
 ## [0.23.0] - 2026-12-12
 
 ### Added
