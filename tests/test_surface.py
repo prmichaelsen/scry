@@ -928,6 +928,35 @@ weight: 0.5
     assert len(ids_batch50) == 5
 
 
+def test_hyphenated_kind_indexed_end_to_end(conn, project_tree):
+    """scry-spec v1.3.0: kind segment may contain hyphens ([a-z]+(-[a-z]+)*).
+
+    Verifies that scry-mcp indexes an entry whose id kind-segment is hyphenated
+    (e.g. ``deliverable-plan.foo~abcd1234``) end-to-end: marker parsed, row
+    appears in scry__doc with the correct kind, and the row is queryable.
+    """
+    hyphenated_doc = """\
+<!-- @scry.entry
+id: deliverable-plan.foo~abcd1234
+kind: deliverable-plan
+summary: test hyphenated kind segment (scry-spec v1.3.0)
+status: draft
+weight: 0.5
+@scry.entry.end -->
+"""
+    f = project_tree / "agent" / "design" / "hyphenated-kind.md"
+    _write(f, hyphenated_doc)
+
+    surface(conn, project_root=project_tree)
+
+    row = conn.execute(
+        "SELECT id, kind, status FROM scry__doc WHERE id = 'deliverable-plan.foo~abcd1234'"
+    ).fetchone()
+    assert row is not None, "hyphenated-kind entry must appear in scry__doc"
+    assert row["kind"] == "deliverable-plan"
+    assert row["status"] == "draft"
+
+
 def test_reindex_file_no_commit_leaves_transaction_open(conn, project_tree):
     """reindex_file(_commit=False) does not commit; data is visible within the
     same connection but a separate read-only connection sees no rows yet."""

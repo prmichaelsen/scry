@@ -4,6 +4,34 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-13
+
+### Changed
+
+- **scry-spec version bumped to 1.3.0.** `SCRY_SPEC_VERSION` is now
+  `"1.3.0"`. The only spec change is that the kind segment in a marker
+  ID may now contain hyphens (`[a-z]+(-[a-z]+)*`), so IDs like
+  `deliverable-plan.foo~abcd1234` are valid when `kind:
+  deliverable-plan` matches. scry-mcp preserves unknown kinds as-is
+  (FR8) — no BASELINE_KINDs were added in this release.
+
+- **`scry-parse>=1.3.0` minimum.** scry-parse 1.3.0 ships the hyphenated
+  kind-segment grammar and enforces id-kind-segment/kind-field agreement
+  in `validate_marker`. **Important for callers of `validate_marker`:**
+  if your project has markers where the id kind-segment does not match
+  the `kind` field (e.g. `id: lesson.foo~…` with `kind: pattern`),
+  `validate_marker` will now return `valid=False` with an explicit error.
+  scry-mcp does **not** call `validate_marker` on the indexing path, so
+  those markers continue to be indexed without error after this upgrade.
+
+### Added
+
+- End-to-end test for hyphenated kind IDs
+  (`test_hyphenated_kind_indexed_end_to_end` in `tests/test_surface.py`).
+  Verifies that a marker with `kind: deliverable-plan` and id
+  `deliverable-plan.foo~abcd1234` is parsed, written to `scry__doc`, and
+  queryable after a `surface()` call.
+
 ## [0.24.0] - 2026-12-13
 
 ### Added

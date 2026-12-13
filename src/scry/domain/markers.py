@@ -34,9 +34,9 @@ BLOCK_KINDS: tuple[str, ...] = ("entry", "anchor")
 # that PINNED_SCRY_SPEC_VERSION matches.  Bump this when implementing
 # features from a new scry-spec release and update tests/conformance/
 # per the bump procedure in tests/conformance/BUMPING.md.
-SCRY_SPEC_VERSION = "1.2.0"
+SCRY_SPEC_VERSION = "1.3.0"
 
-# scry-spec v1.2.0 baseline kinds (scry-mcp extends with "clarification").
+# scry-spec v1.3.0 baseline kinds (scry-mcp extends with "clarification").
 # Unknown kinds are preserved as-is per FR8 — these are only for UI hints.
 DOC_KIND_VALUES = (
     # Documentation/Knowledge
