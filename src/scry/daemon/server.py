@@ -15,6 +15,23 @@ Supported methods (all via Unix-socket JSON protocol):
   ping    → {version, pid}
   surface → runs service.surface.surface() with write conn
   sink    → runs service.sink.sink() with write conn
+
+Thread-safety notes
+-------------------
+_write_conn is shared across handler threads and must only be used while
+_write_lock is held.  get_db() now uses check_same_thread=False so the
+connection can be passed between threads; the lock serialises access.
+
+Shutdown safety
+---------------
+_handle_signal calls stop() then os._exit(0).  Using os._exit() bypasses
+Python's interpreter-teardown sequence, which previously caused two races:
+  1. atexit / __del__ finalizers triggered extra WAL checkpoints after the
+     main checkpoint in stop() completed.
+  2. Python GC killed daemon threads holding open write transactions,
+     leaving the WAL inconsistent.
+os._exit() terminates cleanly after stop() has already checkpointed and
+closed all managed connections.
 """
 from __future__ import annotations
 
@@ -25,6 +42,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -53,9 +71,15 @@ class DaemonServer:
 
         self._lock_fd: "int | None" = None
         self._write_conn = None
+        # Serialise all _write_conn access across handler threads.
+        self._write_lock = threading.Lock()
         self._watcher: ScryWatcher | None = None
         self._server_sock: socket.socket | None = None
         self._stopped = False
+        # Track live handler threads so stop() can drain them before
+        # closing _write_conn.
+        self._active_handlers: set[threading.Thread] = set()
+        self._active_handlers_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -92,7 +116,7 @@ class DaemonServer:
         self._serve()
 
     def stop(self) -> None:
-        """Clean shutdown: stop watcher, close conns, release lock."""
+        """Clean shutdown: drain handlers, checkpoint WAL, close conns, release lock."""
         if self._stopped:
             return
         self._stopped = True
@@ -101,11 +125,32 @@ class DaemonServer:
             self._watcher.stop()
             self._watcher = None
 
+        # Drain active handler threads before touching _write_conn.
+        # Handlers that are mid-dispatch (holding _write_lock) will finish
+        # their current operation and release the lock.  We wait up to 5 s;
+        # any stragglers are abandoned (os._exit follows stop()).
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self._active_handlers_lock:
+                if not self._active_handlers:
+                    break
+            time.sleep(0.05)
+
         if self._write_conn is not None:
-            try:
-                self._write_conn.close()
-            except Exception:
-                pass
+            with self._write_lock:
+                # Checkpoint the WAL before closing so the main DB file is
+                # consistent.  RESTART mode: writes all committed frames back
+                # to the main DB and resets the WAL write position.  This
+                # leaves the DB in a clean, non-corrupted state even if
+                # concurrent reader connections prevent a full TRUNCATE.
+                try:
+                    self._write_conn.execute("PRAGMA wal_checkpoint(RESTART)")
+                except Exception:
+                    pass
+                try:
+                    self._write_conn.close()
+                except Exception:
+                    pass
             self._write_conn = None
 
         if self._server_sock is not None:
@@ -221,6 +266,8 @@ class DaemonServer:
                 args=(client_sock,),
                 daemon=True,
             )
+            with self._active_handlers_lock:
+                self._active_handlers.add(t)
             t.start()
 
     def _handle_client(self, client_sock: socket.socket) -> None:
@@ -244,6 +291,9 @@ class DaemonServer:
                 client_sock.sendall(resp.encode())
             except Exception:
                 pass
+        finally:
+            with self._active_handlers_lock:
+                self._active_handlers.discard(threading.current_thread())
 
     def _dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         method = request.get("method", "")
@@ -254,20 +304,22 @@ class DaemonServer:
 
             elif method == "surface":
                 from scry.service.surface import surface
-                result = surface(
-                    self._write_conn,
-                    force=params.get("force", False),
-                    path=params.get("path"),
-                )
+                with self._write_lock:
+                    result = surface(
+                        self._write_conn,
+                        force=params.get("force", False),
+                        path=params.get("path"),
+                    )
                 return {"ok": True, "result": result}
 
             elif method == "sink":
                 from scry.service.sink import sink
-                result = sink(
-                    self._write_conn,
-                    then_surface=params.get("then_surface", False),
-                    project_root=self._project_root,
-                )
+                with self._write_lock:
+                    result = sink(
+                        self._write_conn,
+                        then_surface=params.get("then_surface", False),
+                        project_root=self._project_root,
+                    )
                 return {"ok": True, "result": result}
 
             else:
@@ -286,4 +338,11 @@ class DaemonServer:
             file=sys.stderr,
         )
         self.stop()
-        sys.exit(0)
+        # Use os._exit() instead of sys.exit() to bypass Python's
+        # interpreter-teardown sequence.  sys.exit() raises SystemExit, which
+        # triggers atexit handlers, GC finalizers, and module-level cleanup —
+        # all of which can kick off extra WAL checkpoints or SQLite operations
+        # after stop() has already closed the managed connections, leaving the
+        # WAL in an inconsistent state.  os._exit() terminates immediately
+        # once stop() has cleanly checkpointed and closed everything.
+        os._exit(0)

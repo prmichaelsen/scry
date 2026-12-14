@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -165,8 +165,8 @@ class _Handler(FileSystemEventHandler):
             # May be a tracked symlink directory being removed
             self.watcher._unschedule_for_symlink(event.src_path)
             return
-        # Check if the deleted path was a tracked symlink
-        if event.src_path in self.watcher._symlink_observers:
+        # Check if the deleted path was a tracked symlink watch
+        if event.src_path in self.watcher._symlink_watches:
             self.watcher._unschedule_for_symlink(event.src_path)
             return
         self.watcher.debounce_delete(event.src_path)
@@ -195,8 +195,12 @@ class ScryWatcher:
         self._debouncer = _Debouncer(debounce_ms, self._process_modify)
         self._delete_debouncer = _Debouncer(debounce_ms, self._process_delete)
         self._stopped = False
-        # DR11: symlink observers — maps symlink_abs_path -> (resolved_target_str, Observer)
-        self._symlink_observers: dict[str, tuple[str, Observer]] = {}
+        # DR11: symlink watches — maps symlink_abs_path -> (resolved_target_str, watchdog.Watch)
+        # Uses self._observer.schedule() instead of separate Observer instances so all
+        # watched paths share one inotify fd.  Creating one Observer per symlinked project
+        # (the old approach) caused inotify watch exhaustion on repos with 20+ linked projects,
+        # silently killing all file-change delivery.
+        self._symlink_watches: dict[str, tuple[str, Any]] = {}
         # Background cold-scan thread (set by start(); join in tests to await completion)
         self.cold_scan_thread: Optional[threading.Thread] = None
 
@@ -237,17 +241,25 @@ class ScryWatcher:
                 self._schedule_for_symlink(str(entry))
 
     def _schedule_for_symlink(self, symlink_path: str) -> None:
-        """DR11: Schedule a watchdog Observer for a directory symlink's resolved target.
+        """DR11: Add a watch on a directory symlink's resolved target.
+
+        Uses self._observer.schedule() so all watched paths share one inotify
+        fd (the main observer's).  This fixes inotify watch exhaustion on repos
+        with many linked projects: the old per-symlink Observer approach
+        multiplied inotify instances and exhausted fs.inotify.max_user_watches
+        silently, killing all file-change delivery.
 
         Guards against two failure modes:
         1. Circular self-reference (e.g. agent/projects/reflection → project root).
-           The target would already be covered by the main observer, and a recursive
-           inotify walk would loop indefinitely, exhausting the watch limit instantly.
+           The target would already be covered by the main observer.
         2. OSError (e.g. inotify watch limit reached on a large project tree).
            Log a warning and degrade gracefully — cold scan still indexes files.
         """
-        if symlink_path in self._symlink_observers:
+        if symlink_path in self._symlink_watches:
             return  # already watching
+        if self._observer is None:
+            # Main observer not started (inotify failed); can't add watches.
+            return
         p = Path(symlink_path)
         if not p.is_symlink() or not p.is_dir():
             return
@@ -264,35 +276,32 @@ class ScryWatcher:
         except (ValueError, OSError):
             pass
 
-        obs = Observer()
-        obs.schedule(_Handler(self), str(real_target_path), recursive=True)
-        obs.daemon = True
         try:
-            obs.start()
+            watch = self._observer.schedule(
+                _Handler(self), str(real_target_path), recursive=True
+            )
         except OSError as exc:
-            # inotify watch limit or other OS resource exhaustion. Degrade gracefully:
-            # log a warning and skip this symlink observer. Live file-change events
-            # for this symlink will be missed, but the cold scan still indexes files.
+            # inotify watch limit or other OS resource exhaustion.
             print(
-                f"[scry watcher] WARNING: could not start observer for {symlink_path!r}: {exc}. "
+                f"[scry watcher] WARNING: could not schedule watch for {symlink_path!r}: {exc}. "
                 "Live updates disabled for this symlink. "
                 "To fix: echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/99-inotify.conf && sudo sysctl -p",
                 file=sys.stderr,
             )
             return
-        self._symlink_observers[symlink_path] = (str(real_target_path), obs)
+        self._symlink_watches[symlink_path] = (str(real_target_path), watch)
 
     def _unschedule_for_symlink(self, symlink_path: str) -> None:
-        """DR11: Stop observer for a deleted symlink and flush its DB rows."""
-        entry = self._symlink_observers.pop(symlink_path, None)
+        """DR11: Remove watch for a deleted symlink and flush its DB rows."""
+        entry = self._symlink_watches.pop(symlink_path, None)
         if entry is None:
             return
-        _resolved_target, obs = entry
-        obs.stop()
-        try:
-            obs.join(timeout=2)
-        except RuntimeError:
-            pass
+        _resolved_target, watch = entry
+        if self._observer is not None:
+            try:
+                self._observer.unschedule(watch)
+            except Exception:
+                pass
         # Compute the relative prefix this symlink had in the DB
         try:
             rel_prefix = str(Path(symlink_path).relative_to(self.project_root)) + "/"
@@ -308,6 +317,15 @@ class ScryWatcher:
         if self._stopped:
             return
         self._stopped = True
+        # Unschedule all symlink watches BEFORE stopping the main observer so
+        # that unschedule() can still reach the observer's internal watch map.
+        for _key, (_target, watch) in list(self._symlink_watches.items()):
+            if self._observer is not None:
+                try:
+                    self._observer.unschedule(watch)
+                except Exception:
+                    pass
+        self._symlink_watches.clear()
         if self._observer is not None:
             self._observer.stop()
             try:
@@ -315,14 +333,6 @@ class ScryWatcher:
             except RuntimeError:
                 pass
             self._observer = None
-        # Stop all symlink observers
-        for _key, (_target, obs) in list(self._symlink_observers.items()):
-            obs.stop()
-            try:
-                obs.join(timeout=2)
-            except RuntimeError:
-                pass
-        self._symlink_observers.clear()
         self._debouncer.shutdown()
         self._delete_debouncer.shutdown()
         if self.is_primary:
@@ -402,6 +412,6 @@ class ScryWatcher:
                 self._observer.schedule(_Handler(self), str(self.project_root), recursive=True)
                 self._observer.daemon = True
                 self._observer.start()
-            self._setup_existing_symlink_observers()
+            self._setup_existing_symlink_observers()  # uses _symlink_watches
             return True
         return False

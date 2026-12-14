@@ -43,8 +43,8 @@ def test_circular_symlink_does_not_crash_watcher(tmp_path: Path):
         # Must not raise — circular symlink should be silently skipped
         w.start(run_cold_scan=False)
         # The circular symlink must NOT be in the symlink observers dict
-        assert str(circular) not in w._symlink_observers, (
-            "Circular symlink should have been skipped, not added to observers"
+        assert str(circular) not in w._symlink_watches, (
+            "Circular symlink should have been skipped, not added to watches"
         )
     finally:
         w.stop()

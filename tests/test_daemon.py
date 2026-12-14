@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -317,3 +318,127 @@ class TestDaemonClient:
             deadline = time.monotonic() + 5
             while sock_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
+
+
+class TestSigtermNoDatabaseCorruption:
+    """SIGTERM must leave project.db uncorrupted (regression for 0.23.0 bug).
+
+    Before the fix: stop() triggered a WAL checkpoint while daemon threads
+    held open write transactions; sys.exit(0) then killed those threads
+    mid-write, leaving the WAL inconsistent and page 1 overwritten with
+    table-leaf data.
+
+    After the fix: stop() drains handler threads, checkpoints with RESTART,
+    closes the write connection, and uses os._exit(0) to avoid Python's
+    interpreter-teardown races.
+    """
+
+    def test_sigterm_db_integrity(self, tmp_path: Path) -> None:
+        """Send SIGTERM and verify the DB passes integrity_check afterwards."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+        db_path = project / ".scry" / "data" / "project.db"
+
+        # Write a file with a marker so there is at least one indexed doc.
+        docs = project / "docs"
+        docs.mkdir()
+        (docs / "fixture.md").write_text(
+            "<!-- @scry.entry\n"
+            "id: lesson.sigterm-test~cafebabe\n"
+            "kind: lesson\n"
+            "summary: SIGTERM corruption regression fixture\n"
+            "status: active\n"
+            "weight: 0.5\n"
+            "@scry.entry.end -->\n"
+            "# fixture\n",
+            encoding="utf-8",
+        )
+
+        proc = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path, timeout=15), "daemon never answered"
+            # Allow catch-up scan to run.
+            time.sleep(1.0)
+
+            # Fire a surface() request to prime the write connection.
+            _daemon_call(sock_path, "surface", {"force": True})
+
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        assert db_path.exists(), "project.db missing after SIGTERM"
+
+        import sqlite3
+        conn = sqlite3.connect(str(db_path))
+        try:
+            result = conn.execute("PRAGMA integrity_check").fetchall()
+            messages = [row[0] for row in result]
+            assert messages == ["ok"], (
+                f"project.db integrity_check failed after SIGTERM: {messages}"
+            )
+        finally:
+            conn.close()
+
+
+class TestConcurrentHandlers:
+    """Concurrent surface() calls via the daemon socket must not raise
+    ProgrammingError (check_same_thread) and must all succeed.
+
+    Before the fix: _write_conn was created in the main thread;
+    handler threads got ProgrammingError on first execute() call.
+    After the fix: check_same_thread=False + _write_lock serialises access.
+    """
+
+    def test_concurrent_surface_requests(self, tmp_path: Path) -> None:
+        """Four simultaneous surface() requests all return ok=True."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+
+        docs = project / "docs"
+        docs.mkdir()
+        for i in range(4):
+            (docs / f"doc{i}.md").write_text(
+                f"<!-- @scry.entry\n"
+                f"id: lesson.concurrent-test-{i}~ab{i:02x}cd{i:02x}ef\n"
+                f"kind: lesson\n"
+                f"summary: concurrent handler test {i}\n"
+                f"status: active\n"
+                f"weight: 0.5\n"
+                f"@scry.entry.end -->\n"
+                f"# doc{i}\n",
+                encoding="utf-8",
+            )
+
+        proc = _start_daemon(project)
+        try:
+            assert _wait_for_sock(sock_path, timeout=15), "daemon never answered"
+            time.sleep(0.5)
+
+            results: list[dict] = []
+            errors: list[Exception] = []
+
+            def call_surface() -> None:
+                try:
+                    r = _daemon_call(sock_path, "surface", {"force": True})
+                    results.append(r)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=call_surface) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+            assert not errors, f"concurrent surface() calls raised: {errors}"
+            assert all(r.get("ok") for r in results), (
+                f"not all surface() calls returned ok=True: {results}"
+            )
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)

@@ -233,7 +233,16 @@ def get_db(db_path: Path | None = None) -> sqlite3.Connection:
     # concurrent wake load (3-5 scry serve processes sharing one DB),
     # 10 s was too short for write-lock contention — 30 s covers the
     # observed worst case without masking actual errors.
-    conn = sqlite3.connect(str(path), timeout=30)
+    #
+    # check_same_thread=False: connections returned by this factory are
+    # used in several multi-threaded contexts — the daemon uses one
+    # write connection shared across handler threads (serialised by
+    # DaemonServer._write_lock), and the watcher creates connections in
+    # debounce-timer threads.  Python's thread-ownership check would
+    # raise ProgrammingError for every daemon handler thread call if
+    # left at the True default.  Callers that share a connection across
+    # threads must serialise access themselves.
+    conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.row_factory = sqlite3.Row

@@ -4,6 +4,68 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-14
+
+### Fixed
+
+- **Daemon hang: watcher stops indexing after initial catch-up scan.**
+  `_schedule_for_symlink` was creating one `Observer` per linked project
+  (`agent/projects/*`). Each Observer starts its own inotify instance and
+  spawns a recursive `inotify_add_watch` walk. With 20+ linked projects
+  the system-wide inotify watch pool is exhausted; watchdog's emitter
+  threads silently die, all file-change events stop arriving, and the
+  daemon stays alive but never indexes another file.
+
+  Fix: removed per-symlink Observer creation. All watched paths are now
+  scheduled via `self._observer.schedule()` on the **single** main
+  Observer, sharing one inotify fd. This eliminates the inotify instance
+  explosion and uses the system's watch budget far more efficiently.
+  `ScryWatcher._symlink_observers` → `_symlink_watches` (tracks
+  `watchdog.Watch` objects instead of `Observer` instances).
+
+- **Daemon corruption on SIGTERM: page 1 overwritten with table-leaf data.**
+  Two races caused `project.db` to be left in an unreadable state after
+  `kill -15`:
+
+  1. `_write_conn` was opened without `check_same_thread=False`. Handler
+     threads calling `surface()` / `sink()` via the socket raised
+     `ProgrammingError` on first execute, and the exception propagated to
+     Python's cleanup path in an inconsistent state.
+
+  2. `_handle_signal` called `sys.exit(0)` after `stop()`. `sys.exit`
+     raises `SystemExit` which triggers Python's interpreter-teardown
+     sequence: atexit handlers, GC finalizers, and module-level cleanup.
+     These triggered extra WAL checkpoints after `stop()` had already
+     closed `_write_conn`, racing against still-running daemon watcher
+     threads that held open write transactions.
+
+  Fixes:
+  - `get_db()` now passes `check_same_thread=False`. All multi-threaded
+    callers that share a connection must serialise access themselves.
+  - `DaemonServer` gains `_write_lock` (threading.Lock) which all
+    handler threads acquire before calling `surface()` or `sink()`.
+  - `stop()` drains active handler threads (5 s window) before touching
+    `_write_conn`, then checkpoints with `PRAGMA wal_checkpoint(RESTART)`
+    before closing the connection.
+  - `_handle_signal` now calls `os._exit(0)` instead of `sys.exit(0)`,
+    terminating immediately after `stop()` completes without entering
+    Python's teardown path.
+
+- **Leaked test daemons from fixture teardown.** Tests that spawn a daemon
+  subprocess now send SIGTERM and call `proc.wait()` in `finally`; the
+  subprocess fixture was previously orphaned when test assertions raised.
+
+### Added
+
+- Regression test `TestSigtermNoDatabaseCorruption`: sends SIGTERM to a
+  running daemon and asserts `PRAGMA integrity_check` returns "ok"
+  afterwards.
+- Regression test `TestConcurrentHandlers`: fires four simultaneous
+  `surface()` requests via the socket and asserts all return `ok=True`
+  (would have raised `ProgrammingError check_same_thread` before the fix).
+
+284/284 tests pass.
+
 ## [0.26.0] - 2026-12-13
 
 ### Added
