@@ -4,6 +4,11 @@ A1 FR8/FR9: clients connect to the Unix socket, send one JSON request,
 read one JSON response, close.  If no daemon is listening, spawn one
 as a detached subprocess and retry until it answers (up to 10 s).
 
+Spawn-race guard: ``connect_or_spawn`` acquires a file-level exclusive
+lock (``daemon.spawn.lock``) before attempting to spawn so that N
+concurrent callers produce exactly one daemon — not N parallel spawn
+attempts that race to the ``_acquire_lock`` inside the daemon.
+
 Usage::
 
     client = connect_or_spawn(project_root)
@@ -11,6 +16,7 @@ Usage::
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import socket
@@ -31,6 +37,19 @@ def get_daemon_sock_path(project_root: Path | None = None) -> Path:
 def get_daemon_lock_path(project_root: Path | None = None) -> Path:
     root = project_root or get_project_root()
     return root / ".scry" / "runtime" / "daemon.lock"
+
+
+def get_daemon_spawn_lock_path(project_root: Path | None = None) -> Path:
+    """Path to the per-project spawn-coordination lock.
+
+    Held (exclusive, non-blocking) only during the
+    check→spawn→wait sequence.  Released immediately once
+    the daemon answers ping.  Purpose: serialise concurrent
+    ``connect_or_spawn`` callers so at most one of them ever
+    calls ``_spawn_daemon``.
+    """
+    root = project_root or get_project_root()
+    return root / ".scry" / "runtime" / "daemon.spawn.lock"
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +108,12 @@ def connect_or_spawn(
     detached background process and waits up to *timeout_s* seconds for
     it to become reachable.
 
+    Spawn-race guard: acquires ``daemon.spawn.lock`` (exclusive, blocking)
+    before attempting to spawn so that N concurrent callers produce exactly
+    one daemon process.  After acquiring the lock, re-checks the socket
+    before spawning (double-checked locking pattern) so callers that blocked
+    on the spawn-lock return immediately once the daemon is up.
+
     Raises RuntimeError if the daemon cannot be contacted within the timeout.
     """
     root = project_root or get_project_root()
@@ -102,17 +127,39 @@ def connect_or_spawn(
     except (ConnectionRefusedError, FileNotFoundError, OSError):
         pass
 
-    # Spawn daemon as a detached subprocess.
-    _spawn_daemon(root)
+    # Acquire the spawn-lock so only one caller runs the spawn path at a time.
+    spawn_lock_path = get_daemon_spawn_lock_path(root)
+    spawn_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    spawn_fd = os.open(str(spawn_lock_path), os.O_CREAT | os.O_WRONLY)
+    try:
+        # Blocking acquire — wait for any in-progress spawn to finish.
+        fcntl.flock(spawn_fd, fcntl.LOCK_EX)
 
-    # Wait for it to answer.
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        time.sleep(0.1)
+        # Double-check: a previous waiter may have already spawned the daemon.
         try:
             client.ping()
             return client
         except (ConnectionRefusedError, FileNotFoundError, OSError):
+            pass
+
+        # Still no daemon — spawn one.
+        _spawn_daemon(root)
+
+        # Wait for it to answer, then release the spawn-lock.
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            try:
+                client.ping()
+                return client
+            except (ConnectionRefusedError, FileNotFoundError, OSError):
+                pass
+
+    finally:
+        try:
+            fcntl.flock(spawn_fd, fcntl.LOCK_UN)
+            os.close(spawn_fd)
+        except Exception:
             pass
 
     raise RuntimeError(

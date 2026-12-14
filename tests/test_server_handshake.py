@@ -8,13 +8,22 @@ every client to time out.
 
 The test starts `python -m scry` in a subprocess, sends the MCP
 initialize request, and asserts a valid response arrives within 5 s.
+
+Daemon-leak fix (v0.30.0): each test that starts an MCP server also kills
+the daemon the server spawns.  Previously the server's background
+``connect_or_spawn`` call started a detached daemon that outlived the test
+process and appeared as a leaked process (observed as a third daemon on
+``/mnt/ext/reflection`` during 2026-12-14 investigation).
 """
 from __future__ import annotations
 
 import json
+import os
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -30,6 +39,34 @@ INITIALIZE_REQUEST = json.dumps({
 }) + "\n"
 
 HANDSHAKE_TIMEOUT_S = 5
+
+
+def _kill_project_daemon(project: Path) -> None:
+    """Kill the scry daemon that was spawned for *project*, if any.
+
+    Reads the daemon PID from ``daemon.lock`` and sends SIGTERM.  Waits
+    up to 2 s for the process to exit so the lock file is released before
+    the next test starts.
+    """
+    lock_path = project / ".scry" / "runtime" / "daemon.lock"
+    if not lock_path.exists():
+        return
+    try:
+        pid = int(lock_path.read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    # Wait for the daemon to exit so the lock is released.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.05)
 
 
 def _make_project(tmp_path: Path) -> Path:
@@ -83,6 +120,9 @@ def test_mcp_initialize_handshake_completes_within_deadline(tmp_path: Path) -> N
     finally:
         if proc.poll() is None:
             proc.kill()
+        # Kill the daemon the MCP server may have spawned in its background
+        # connect_or_spawn thread — without this, the daemon outlives the test.
+        _kill_project_daemon(project)
 
     # Parse first line of stdout as JSON.
     lines = stdout.decode(errors="replace").strip().splitlines()
@@ -142,6 +182,7 @@ def test_mcp_initialize_returns_canonical_minimal_form_instructions(
         if proc.poll() is None:
             proc.kill()
             proc.communicate()
+        _kill_project_daemon(project)
 
     lines = stdout.decode(errors="replace").strip().splitlines()
     assert lines, "Server produced no stdout"

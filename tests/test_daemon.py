@@ -1,6 +1,6 @@
-"""Daemon acceptance tests (v0.23.0).
+"""Daemon acceptance tests (v0.23.0 → v0.30.0).
 
-Acceptance criteria:
+Acceptance criteria (original):
   AC1  Three `scry serve` processes on one repo share one daemon.
        Only the daemon holds the write lock (flock); show this with a test.
   AC2  kill -9 on the daemon leaves no stale lock — the next client can
@@ -8,6 +8,10 @@ Acceptance criteria:
   AC3  A file edited while the daemon is down is indexed by the catch-up
        scan on the next start.
   AC4  Existing tests still pass (checked by the full suite; not repeated).
+
+Acceptance criteria (v0.30.0 — spawn-race fix):
+  AC5  N concurrent connect_or_spawn() calls produce exactly ONE daemon
+       process — the spawn-lock (daemon.spawn.lock) serialises callers.
 """
 from __future__ import annotations
 
@@ -442,3 +446,61 @@ class TestConcurrentHandlers:
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+class TestSpawnRace:
+    """AC5: N concurrent connect_or_spawn() calls produce exactly one daemon.
+
+    Before the fix: each caller independently checked the socket, saw no
+    daemon, and called _spawn_daemon().  N concurrent callers produced N
+    concurrent spawn attempts; the daemon lock (flock) prevented N daemons
+    from persisting, but the race was noisy and slow.
+
+    After the fix: daemon.spawn.lock serialises callers with double-checked
+    locking — only one caller ever calls _spawn_daemon(); the rest re-check
+    and return the already-running daemon.
+    """
+
+    def test_concurrent_connect_or_spawn_one_daemon(self, tmp_path: Path) -> None:
+        """8 concurrent connect_or_spawn() calls → exactly 1 daemon PID."""
+        project = _make_project(tmp_path)
+        sock_path = project / ".scry" / "runtime" / "daemon.sock"
+        lock_path = project / ".scry" / "runtime" / "daemon.lock"
+
+        from scry.daemon.client import connect_or_spawn
+
+        pids: list[int] = []
+        errors: list[Exception] = []
+
+        def try_spawn() -> None:
+            try:
+                client = connect_or_spawn(project_root=project, timeout_s=15.0)
+                pids.append(client.ping()["pid"])
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=try_spawn) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+
+        assert not errors, f"connect_or_spawn raised: {errors}"
+
+        # All callers must have connected to the same daemon.
+        unique_pids = set(pids)
+        assert len(unique_pids) == 1, (
+            f"Expected 1 unique daemon PID, got {len(unique_pids)}: {unique_pids} — "
+            "spawn-race guard not working"
+        )
+        assert len(pids) == 8, f"Expected 8 successful calls, got {len(pids)}"
+
+        # Clean up.
+        daemon_pid = unique_pids.pop()
+        try:
+            os.kill(daemon_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5
+        while sock_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)

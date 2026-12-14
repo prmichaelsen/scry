@@ -3,10 +3,25 @@
 Implements: 150ms debounce, lock-file primary election, cold scan on
 promotion, soft/hard delete semantics, binary-file skip, symlink-target
 observers (DR11).
+
+Serial-writer architecture (v0.30.0):
+  File events are debounced then enqueued into ``_write_queue``.  A single
+  background thread (``_writer_loop``) drains the queue using ONE persistent
+  connection.  This eliminates the WAL write-lock contention that caused
+  silent event drops when 100+ files were modified in rapid succession: the
+  old approach spawned one ``threading.Timer`` callback per event, each
+  opening its own ``get_db()`` connection.  Under load some writes timed out
+  (``OperationalError: database is locked``) and were silently dropped.
+
+  Overflow guard: if the queue grows beyond ``OVERFLOW_QUEUE_THRESHOLD``
+  events, all further events are coalesced into a single full ``surface()``
+  rescan.  This handles both OS inotify-queue overflow (``IN_Q_OVERFLOW``)
+  and bulk edits faster than the writer thread can drain.
 """
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
 import time
@@ -25,6 +40,11 @@ from scry.config import (
     get_project_root,
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
+
+# When the pending-event queue exceeds this size, discard individual events
+# and schedule a full surface() rescan instead.  Prevents memory growth and
+# handles inotify IN_Q_OVERFLOW (which can silently drop hundreds of events).
+OVERFLOW_QUEUE_THRESHOLD: int = 256
 
 
 class LockFile:
@@ -192,8 +212,8 @@ class ScryWatcher:
         self.lock = LockFile(get_lock_path(self.project_root))
         self.is_primary = False
         self._observer: Optional[Observer] = None
-        self._debouncer = _Debouncer(debounce_ms, self._process_modify)
-        self._delete_debouncer = _Debouncer(debounce_ms, self._process_delete)
+        self._debouncer = _Debouncer(debounce_ms, self._enqueue_modify)
+        self._delete_debouncer = _Debouncer(debounce_ms, self._enqueue_delete)
         self._stopped = False
         # DR11: symlink watches — maps symlink_abs_path -> (resolved_target_str, watchdog.Watch)
         # Uses self._observer.schedule() instead of separate Observer instances so all
@@ -203,11 +223,28 @@ class ScryWatcher:
         self._symlink_watches: dict[str, tuple[str, Any]] = {}
         # Background cold-scan thread (set by start(); join in tests to await completion)
         self.cold_scan_thread: Optional[threading.Thread] = None
+        # Serial write queue (v0.30.0).
+        # Items are 2-tuples: ("modify"|"delete"|"rescan", path_str).
+        # Sentinel None → writer thread should exit.
+        self._write_queue: queue.Queue = queue.Queue()
+        self._writer_thread: Optional[threading.Thread] = None
+        # Guards against scheduling more than one pending rescan at a time.
+        self._rescan_pending = False
+        self._rescan_lock = threading.Lock()
 
     def start(self, run_cold_scan: bool = True) -> None:
         self.is_primary = self.lock.claim()
         if not self.is_primary:
             return
+        # Start the serial writer thread before the observer so events are
+        # never enqueued into an un-drained queue.
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            daemon=True,
+            name="scry-writer",
+        )
+        self._writer_thread.start()
+
         self._observer = Observer()
         self._observer.schedule(_Handler(self), str(self.project_root), recursive=True)
         self._observer.daemon = True
@@ -302,16 +339,13 @@ class ScryWatcher:
                 self._observer.unschedule(watch)
             except Exception:
                 pass
-        # Compute the relative prefix this symlink had in the DB
+        # Compute the relative prefix this symlink had in the DB.
+        # Route through the writer queue to stay on the single-writer path.
         try:
             rel_prefix = str(Path(symlink_path).relative_to(self.project_root)) + "/"
         except ValueError:
             return
-        conn = get_db(self.db_path)
-        try:
-            handle_subtree_deletion(conn, rel_prefix)
-        finally:
-            conn.close()
+        self._write_queue.put(("subtree_delete", rel_prefix))
 
     def stop(self) -> None:
         if self._stopped:
@@ -335,6 +369,11 @@ class ScryWatcher:
             self._observer = None
         self._debouncer.shutdown()
         self._delete_debouncer.shutdown()
+        # Signal the writer thread to exit and wait for it.
+        if self._writer_thread is not None:
+            self._write_queue.put(None)  # sentinel
+            self._writer_thread.join(timeout=5)
+            self._writer_thread = None
         if self.is_primary:
             self.lock.release()
             self.is_primary = False
@@ -348,6 +387,95 @@ class ScryWatcher:
         if not self.is_primary:
             return
         self._delete_debouncer.trigger(abs_path, abs_path)
+
+    # ------------------------------------------------------------------
+    # Serial writer thread (v0.30.0)
+    # ------------------------------------------------------------------
+
+    def _enqueue_modify(self, abs_path: str) -> None:
+        """Post-debounce: enqueue a modify event or trigger overflow rescan."""
+        if self._write_queue.qsize() >= OVERFLOW_QUEUE_THRESHOLD:
+            self._schedule_rescan("overflow: modify queue exceeded threshold")
+            return
+        path = Path(abs_path)
+        if path.exists() and path.is_file():
+            self._write_queue.put(("modify", abs_path))
+
+    def _enqueue_delete(self, abs_path: str) -> None:
+        """Post-debounce: enqueue a delete event."""
+        self._write_queue.put(("delete", abs_path))
+
+    def _schedule_rescan(self, reason: str = "") -> None:
+        """Schedule a full surface() rescan via the writer queue (idempotent)."""
+        with self._rescan_lock:
+            if self._rescan_pending:
+                return
+            self._rescan_pending = True
+        if reason:
+            print(f"[scry watcher] scheduling full rescan: {reason}", file=sys.stderr)
+        self._write_queue.put(("rescan", ""))
+
+    def _writer_loop(self) -> None:
+        """Single background thread: drain _write_queue with one persistent connection.
+
+        Using one connection eliminates WAL write-lock contention that caused
+        silent event drops when 100+ events fired simultaneously (the old
+        per-event get_db() approach).
+        """
+        conn = get_db(self.db_path)
+        try:
+            while True:
+                try:
+                    item = self._write_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self._stopped:
+                        break
+                    continue
+                if item is None:
+                    # Sentinel from stop(): exit cleanly.
+                    self._write_queue.task_done()
+                    break
+                kind, path_str = item
+                try:
+                    if kind == "modify":
+                        path = Path(path_str)
+                        if path.exists() and path.is_file():
+                            reindex_file(conn, path, self.project_root)
+                    elif kind == "delete":
+                        try:
+                            rel = str(Path(path_str).relative_to(self.project_root))
+                            handle_file_deletion(conn, rel)
+                        except ValueError:
+                            pass
+                    elif kind == "subtree_delete":
+                        # path_str is already a relative prefix (ends with /)
+                        handle_subtree_deletion(conn, path_str)
+                    elif kind == "rescan":
+                        from scry.service.surface import surface
+                        surface(conn, project_root=self.project_root, force=False)
+                        with self._rescan_lock:
+                            self._rescan_pending = False
+                    # Drain any stale modify/delete events that were enqueued
+                    # before the rescan ran — they are now covered by the rescan.
+                    # We do NOT drain here because the events may refer to files
+                    # changed AFTER the rescan started.  Let them process normally.
+                except Exception as exc:
+                    print(
+                        f"[scry watcher] error processing {kind}:{path_str!r}: {exc}",
+                        file=sys.stderr,
+                    )
+                finally:
+                    self._write_queue.task_done()
+        finally:
+            conn.close()
+
+    def flush(self) -> None:
+        """Block until all queued events have been processed.
+
+        Useful in tests: call after modifying files to ensure the writer
+        thread has indexed them before making assertions.
+        """
+        self._write_queue.join()
 
     def cold_scan(self) -> None:
         from scry.service.surface import surface
@@ -379,33 +507,21 @@ class ScryWatcher:
         finally:
             conn.close()
 
-    def _process_modify(self, abs_path: str) -> None:
-        path = Path(abs_path)
-        if not path.exists() or not path.is_file():
-            return
-        conn = get_db(self.db_path)
-        try:
-            reindex_file(conn, path, self.project_root)
-        finally:
-            conn.close()
-
-    def _process_delete(self, abs_path: str) -> None:
-        try:
-            rel = str(Path(abs_path).relative_to(self.project_root))
-        except ValueError:
-            return
-        conn = get_db(self.db_path)
-        try:
-            handle_file_deletion(conn, rel)
-        finally:
-            conn.close()
-
     def try_promote(self) -> bool:
         """Re-attempt primary claim. Run cold scan if newly promoted."""
         if self.is_primary:
             return True
         if self.lock.claim():
             self.is_primary = True
+            # Start writer thread if not already running (may not have been
+            # started if this instance was created as a non-primary watcher).
+            if self._writer_thread is None or not self._writer_thread.is_alive():
+                self._writer_thread = threading.Thread(
+                    target=self._writer_loop,
+                    daemon=True,
+                    name="scry-writer",
+                )
+                self._writer_thread.start()
             self.cold_scan()
             if self._observer is None:
                 self._observer = Observer()

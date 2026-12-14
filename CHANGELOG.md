@@ -4,6 +4,59 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2026-12-14
+
+### Fixed
+
+- **Duplicate daemon spawn race (TOCTOU).** `connect_or_spawn` now
+  acquires a per-project `daemon.spawn.lock` (flock LOCK_EX) before
+  spawning, then re-pings the socket before actually spawning. This
+  closes the window where two callers could both fail the initial ping
+  and both fork a daemon. The lock is released before the caller
+  returns so normal operation is unaffected.
+
+- **Watcher drops bulk-edit events (WAL write contention).** The old
+  `_process_modify` / `_process_delete` paths opened a fresh
+  `get_db()` per debounced callback. Under bulk edits (157 files
+  modified in ~1 second), 157 write connections competed for the WAL
+  write lock and silently dropped events on `OperationalError`. Fixed
+  by routing all writes through a serial `_writer_loop` thread that
+  holds one persistent connection and drains a `queue.Queue`. Bulk
+  events never contend because they never hold multiple connections at
+  once.
+
+- **Overflow guard.** When the write queue reaches
+  `OVERFLOW_QUEUE_THRESHOLD` (256) pending events, `_enqueue_modify`
+  discards further individual events and schedules a full `surface()`
+  rescan instead. This bounds worst-case memory growth and ensures
+  nothing is missed under extreme write bursts.
+
+- **Test daemon leak.** `test_server_handshake.py` spawned an MCP
+  server which background-spawned a daemon; the daemon outlived the
+  test process and held the `daemon.lock` for the fixture's project
+  dir, causing later tests to fail. Fixed by adding
+  `_kill_project_daemon(project)` calls in both test `finally` blocks.
+
+- **`__version__` stale.** `src/scry/__init__.py` was behind
+  `pyproject.toml`; now both report `0.30.0`.
+
+### Added
+
+- **`ScryWatcher.flush()`.** Calls `_write_queue.join()` — blocks the
+  caller until all queued write events have been processed. Useful
+  for tests and for callers that need consistency guarantees after a
+  batch of `_enqueue_modify` calls.
+
+- **5 new tests** covering:
+  - `TestSpawnRace.test_concurrent_connect_or_spawn_one_daemon` — 8
+    concurrent threads all get the same daemon PID.
+  - `TestSerialWriterQueue.test_bulk_modify_all_indexed` — 100
+    simultaneous enqueues + flush → all 100 indexed.
+  - `TestSerialWriterQueue.test_flush_waits_for_writer` — flush
+    blocks until write is committed.
+  - `TestOverflowRescan.test_overflow_schedules_rescan` — enqueue
+    past threshold → `_rescan_pending` is True.
+
 ## [0.29.0] - 2026-12-14
 
 ### Added

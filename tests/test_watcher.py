@@ -1,15 +1,23 @@
 """Watcher tests (FR8-FR12). Lightweight — full event-loop coverage requires
 filesystem timing that's brittle in CI; here we test the lock and debouncer
-in isolation, plus a single end-to-end smoke pass."""
+in isolation, plus a single end-to-end smoke pass.
+
+v0.30.0 additions:
+  - serial writer queue: 100 rapid file modifications are all indexed
+  - overflow rescan: queue saturation triggers a surface() rescan
+  - flush() helper: waits for all queued events to be processed
+"""
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
 from pathlib import Path
 
 import pytest
 
-from scry.service.watcher import LockFile, _Debouncer, ScryWatcher
+from scry.service.migration import run_migrations
+from scry.service.watcher import LockFile, ScryWatcher, _Debouncer, OVERFLOW_QUEUE_THRESHOLD
 
 
 def test_circular_symlink_does_not_crash_watcher(tmp_path: Path):
@@ -119,6 +127,35 @@ def test_excluded_uses_relative_path(tmp_path: Path):
     assert h._excluded(outside), "_excluded must exclude files outside project_root"
 
 
+def _make_watcher_project(tmp_path: Path, subdir: str = "proj") -> tuple[Path, Path]:
+    """Create a minimal scry project; return (project_root, db_path)."""
+    project = tmp_path / subdir
+    project.mkdir(parents=True, exist_ok=True)
+    db_path = project / ".scry" / "data" / "project.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    run_migrations(conn=conn)
+    conn.close()
+    return project, db_path
+
+
+def _marker_text(scry_id: str, kind: str = "task") -> str:
+    return (
+        f"<!-- @scry.entry\nid: {scry_id}\nkind: {kind}\n"
+        f"summary: test marker\nstatus: draft\nweight: 0.1\n"
+        f"@scry.entry.end -->\n# body\n"
+    )
+
+
+def _count_docs(db_path: Path) -> int:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    n = conn.execute("SELECT COUNT(*) AS n FROM scry__doc WHERE missing_since IS NULL").fetchone()["n"]
+    conn.close()
+    return n
+
+
 def test_watcher_smoke_indexes_existing_file(tmp_path: Path):
     project = tmp_path / "proj"
     (project / "agent").mkdir(parents=True)
@@ -128,8 +165,6 @@ def test_watcher_smoke_indexes_existing_file(tmp_path: Path):
         "<!-- @scry.entry\nid: task.smoke~aaaaaaaa\nkind: task\nsummary: smoke\nstatus: draft\nweight: 0.1\n@scry.entry.end -->\n",
         encoding="utf-8",
     )
-    from scry.service.migration import run_migrations
-    import sqlite3
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     run_migrations(conn=conn)
@@ -148,3 +183,121 @@ def test_watcher_smoke_indexes_existing_file(tmp_path: Path):
         assert row is not None
     finally:
         w.stop()
+
+
+class TestSerialWriterQueue:
+    """v0.30.0 — serial writer thread processes events without dropping any."""
+
+    def test_bulk_modify_all_indexed(self, tmp_path: Path) -> None:
+        """100 files modified rapidly are all indexed by the serial writer.
+
+        Before the fix: each debounced callback opened its own get_db()
+        connection and competed for the WAL write lock — under load, some
+        writes timed out and were silently dropped.
+
+        After the fix: all events go through a single-writer queue; there
+        is no WAL contention.
+        """
+        project, db_path = _make_watcher_project(tmp_path)
+        N = 100
+        docs_dir = project / "docs"
+        docs_dir.mkdir()
+
+        w = ScryWatcher(project_root=project, db_path=db_path, debounce_ms=10)
+        try:
+            w.start(run_cold_scan=False)
+            # Write N files and directly enqueue via _enqueue_modify (bypasses
+            # watchdog filesystem events, which are OS-timing-dependent in CI).
+            for i in range(N):
+                p = docs_dir / f"doc{i:03d}.md"
+                p.write_text(
+                    _marker_text(f"task.bulk-{i:03d}~ab{i:04x}cd"),
+                    encoding="utf-8",
+                )
+                w._enqueue_modify(str(p))
+            # flush() waits for all queued events to drain.
+            w.flush()
+        finally:
+            w.stop()
+
+        count = _count_docs(db_path)
+        assert count == N, (
+            f"Expected {N} indexed docs after bulk modify, got {count} — "
+            "serial writer may be dropping events"
+        )
+
+    def test_flush_waits_for_writer(self, tmp_path: Path) -> None:
+        """flush() blocks until the writer thread has processed all queued events."""
+        project, db_path = _make_watcher_project(tmp_path)
+        f = project / "single.md"
+        f.write_text(_marker_text("task.flush-test~cafebabe"), encoding="utf-8")
+
+        w = ScryWatcher(project_root=project, db_path=db_path)
+        try:
+            w.start(run_cold_scan=False)
+            w._enqueue_modify(str(f))
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = 'task.flush-test~cafebabe'"
+        ).fetchone()
+        conn.close()
+        assert row is not None, "flush() returned before writer indexed the file"
+
+
+class TestOverflowRescan:
+    """v0.30.0 — overflow guard: when queue exceeds threshold, rescan is scheduled."""
+
+    def test_overflow_schedules_rescan(self, tmp_path: Path) -> None:
+        """_enqueue_modify calls _schedule_rescan when queue size >= threshold.
+
+        We test the overflow logic in isolation: create a watcher, start only the
+        writer thread (via start()), then pause it with a threading.Event so the
+        queue doesn't drain while we fill it.  After filling past the threshold,
+        assert that _rescan_pending was set.
+        """
+        import threading as _threading
+        project, db_path = _make_watcher_project(tmp_path)
+        docs_dir = project / "docs"
+        docs_dir.mkdir()
+        # Write enough files so _enqueue_modify doesn't reject them on the
+        # "path.exists()" check.
+        for i in range(OVERFLOW_QUEUE_THRESHOLD + 10):
+            (docs_dir / f"d{i}.md").write_text("# dummy\n")
+
+        w = ScryWatcher(project_root=project, db_path=db_path)
+        # Inject a pause gate into the writer loop by replacing the queue with
+        # one that blocks gets until we release the gate.
+        gate = _threading.Event()
+        orig_queue = w._write_queue
+
+        import queue as _queue
+
+        class _GatedQueue(_queue.Queue):
+            """Queue.get() blocks until gate is set, then delegates normally."""
+            def get(self, block=True, timeout=None):
+                gate.wait()
+                return super().get(block=block, timeout=timeout)
+
+        w._write_queue = _GatedQueue()
+
+        try:
+            w.start(run_cold_scan=False)
+
+            # Fill the queue past the overflow threshold.
+            # The writer thread is blocked on gate.wait(), so the queue grows.
+            for i in range(OVERFLOW_QUEUE_THRESHOLD + 1):
+                w._enqueue_modify(str(docs_dir / f"d{i}.md"))
+
+            assert w._rescan_pending, (
+                "_rescan_pending should be True after enqueuing past "
+                f"OVERFLOW_QUEUE_THRESHOLD={OVERFLOW_QUEUE_THRESHOLD}"
+            )
+        finally:
+            # Release the gate so the writer thread can exit cleanly.
+            gate.set()
+            w.stop()
