@@ -274,6 +274,42 @@ def _cmd_links_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_links_fix(args: argparse.Namespace) -> int:
+    """scry links fix [PATH...] — rewrite stale link targets in-place."""
+    from scry.config import get_db, get_project_root
+    from scry.service.migration import run_migrations
+    from scry.service.link_fixer import fix_links
+
+    root = get_project_root()
+    conn = get_db()
+    try:
+        run_migrations(conn=conn)
+        paths: "list[str] | None" = args.paths if args.paths else None
+        result = fix_links(conn, root, paths)
+        conn.commit()
+    finally:
+        conn.close()
+
+    for r in result.rewrites:
+        print(
+            f"{r.source_path}:{r.line_no}: FIXED"
+            f"      [{r.target_id}] → ({r.new_target})"
+        )
+
+    total = result.fixed
+    skipped = result.skipped_hash_mismatch + result.skipped_dangling + result.skipped_ambiguous
+    parts = [f"{total} rewrite(s)"]
+    if result.skipped_hash_mismatch:
+        parts.append(f"{result.skipped_hash_mismatch} skipped (hash changed)")
+    if result.skipped_dangling:
+        parts.append(f"{result.skipped_dangling} skipped (dangling)")
+    if result.skipped_ambiguous:
+        parts.append(f"{result.skipped_ambiguous} skipped (ambiguous)")
+    print(f"\n{', '.join(parts)}", file=sys.stderr)
+
+    return 0 if total >= 0 else 1
+
+
 def _cmd_version() -> int:
     print(__version__)
     return 0
@@ -376,6 +412,22 @@ def main(argv: list[str] | None = None) -> int:
             "Without arguments, checks all indexed links."
         ),
     )
+    p_links_fix = links_sub.add_parser(
+        "fix",
+        help=(
+            "Rewrite stale link targets in-place using a compare-and-swap "
+            "write. Dangling and ambiguous links are never touched."
+        ),
+    )
+    p_links_fix.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help=(
+            "Project-root-relative file paths to fix. "
+            "Without arguments, fixes all indexed files with stale links."
+        ),
+    )
 
     args = parser.parse_args(argv)
     if args.command is None or args.command == "serve":
@@ -409,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         lc = getattr(args, "links_command", None)
         if lc == "check":
             return _cmd_links_check(args)
+        if lc == "fix":
+            return _cmd_links_fix(args)
         p_links.print_help()
         return 2
     parser.print_help()

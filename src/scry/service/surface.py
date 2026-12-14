@@ -349,7 +349,10 @@ def upsert_doc(
     marker: DocMarker,
     rel_path: str,
     project_root: "Path | None" = None,
-) -> None:
+) -> "str | None":
+    """Upsert a doc marker.  Returns the old path when the doc moved to a
+    new path (Trigger 2 signal for the link fixer); returns None otherwise.
+    """
     h = content_hash(marker.raw_body)
     row = conn.execute(
         "SELECT content_hash, current_path FROM scry__doc WHERE id = ?", (marker.id,)
@@ -357,7 +360,7 @@ def upsert_doc(
     ephemeral = _is_ephemeral(rel_path)
 
     if row is not None and row["content_hash"] == h and row["current_path"] == rel_path:
-        return
+        return None
 
     summary = marker.summary or ""
     kind = marker.kind or "internal"
@@ -366,6 +369,8 @@ def upsert_doc(
     # Serialize extras to compact JSON-text; NULL when absent so the column
     # stays sparse and JSON1 predicates short-circuit on missing data.
     extras_json = json.dumps(marker.extras, separators=(",", ":")) if marker.extras else None
+
+    path_changed_from: "str | None" = None   # Trigger 2 signal
 
     if row is None:
         conn.execute(
@@ -410,6 +415,9 @@ def upsert_doc(
                         f"id claimed by multiple files: {old_path} and {rel_path}",
                     ),
                 )
+            else:
+                # Genuine move: signal Trigger 2 to the caller.
+                path_changed_from = old_path
         conn.execute(
             """
             UPDATE scry__doc SET kind = ?, summary = ?, rationale = ?, applies = ?,
@@ -463,6 +471,8 @@ def upsert_doc(
             """,
             (marker.id, rel_path, msg),
         )
+
+    return path_changed_from
 
 
 # ---------------------------------------------------------------------------
@@ -684,9 +694,13 @@ def reindex_file(
         index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
         index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
 
+    # Collect moved-doc IDs for Trigger 2 (link fixer path-change handling).
+    moved_doc_ids: list[str] = []
     if index_entries:
         for d in parsed.docs:
-            upsert_doc(conn, d, rel_path, project_root=project_root)
+            old_path = upsert_doc(conn, d, rel_path, project_root=project_root)
+            if old_path is not None:
+                moved_doc_ids.append(d.id)
 
     # The first doc in the file owns anchors and binds (when entries are indexed).
     first_doc_id: str | None = (
@@ -738,7 +752,7 @@ def reindex_file(
     _record_warnings(conn, parsed, rel_path)
 
     # -----------------------------------------------------------------
-    # Link extraction + lint (Trigger 1 from the link-fixer design).
+    # Link extraction + lint/fix (Trigger 1 from the link-fixer design).
     # Runs only for Markdown files; skipped when link_fix_mode = "off".
     # -----------------------------------------------------------------
     if abs_path.suffix.lower() == ".md":
@@ -752,9 +766,46 @@ def reindex_file(
             from scry.service.link_checker import check_links_for_file, upsert_links
             links = extract_links(content)
             upsert_links(conn, rel_path, links)
-            # Lint mode (and auto, which behaves as lint until Wake B):
-            # write warning rows; never touch files.
+
+            # Auto mode: attempt CAS rewrites for stale links in this file.
+            if lf_cfg.mode == "auto":
+                from scry.service.link_fixer import (
+                    should_auto_fix,
+                    compute_new_target,
+                    cas_rewrite_links,
+                )
+                from scry.service.link_checker import _lookup_index_paths, _resolve_target
+                if should_auto_fix(rel_path, abs_path, lf_cfg):
+                    rewrites: list[tuple] = []
+                    for lref in links:
+                        index_paths = _lookup_index_paths(conn, lref.target_id)
+                        if len(index_paths) != 1:
+                            continue    # dangling or ambiguous — never rewrite
+                        index_path = index_paths[0]
+                        if not (project_root / index_path).is_file():
+                            continue
+                        resolved = _resolve_target(lref.raw_target, rel_path)
+                        if resolved is None or resolved == index_path.replace("\\", "/"):
+                            continue    # already correct
+                        new_target = compute_new_target(rel_path, index_path)
+                        rewrites.append((lref, new_target))
+                    if rewrites:
+                        # CAS-rewrite; watcher will re-fire for the written file
+                        # (Trigger 1 again), and the second pass will find no stale
+                        # links — the loop terminates in one iteration.
+                        cas_rewrite_links(abs_path, rewrites, conn, rel_path)
+
+            # Lint check: write/clear scry__warning rows.
             check_links_for_file(conn, rel_path, links, project_root)
+
+            # Trigger 2: when this file's doc moved to a new path, check every
+            # file that links to it and update their stale_link warnings.
+            if moved_doc_ids:
+                from scry.service.link_fixer import check_inbound_links_for_moved_doc
+                for moved_id in moved_doc_ids:
+                    check_inbound_links_for_moved_doc(
+                        conn, moved_id, project_root, lf_cfg
+                    )
         else:
             # mode = "off": clear any stale link rows and warnings for this file
             conn.execute("DELETE FROM scry__link WHERE source_path = ?", (rel_path,))

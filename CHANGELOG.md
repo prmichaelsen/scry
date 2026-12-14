@@ -4,6 +4,57 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-14
+
+### Added
+
+- **Link auto-fixer (CAS write).** `scry.service.link_fixer` implements
+  compare-and-swap rewrites for stale tracked Markdown links.
+
+  - `fix_links(conn, project_root, paths)` — called explicitly (CLI or
+    agent); resolves symlinks via `realpath`, reads original bytes and
+    hashes them, writes a temp file in the same directory, re-hashes the
+    original before replacing, and calls `os.replace` only when the hash
+    still matches. File mode is preserved. Skips dangling (target ID not
+    in the index) and ambiguous (target ID in multiple files) links.
+
+  - `should_auto_fix(rel_path, abs_path, lf_cfg)` — scope guard for
+    watcher auto mode. Always excludes `**/reports/**`,
+    `**/.instances/**`, and git worktrees regardless of scope config.
+
+  - `check_inbound_links_for_moved_doc(conn, moved_id, project_root,
+    lf_cfg)` — Trigger 2: when `upsert_doc` detects a path change for
+    an existing scry ID, queries `scry__link` for every file that links
+    to that ID and re-checks (or rewrites in auto mode) those inbound
+    links.
+
+  - `link_fix_mode = "auto"` opt-in for the watcher. Default remains
+    `"lint"`. Auto mode rewrites stale links in-place using the CAS
+    write path; excluded paths (reports, .instances, git worktrees)
+    are never touched in auto mode.
+
+  - `link_rewritten` warning written to `scry__warning` when auto mode
+    rewrites a link; carries file, line, old target, new target.
+
+- **`scry links fix [PATH...]` CLI command.** Applies the same CAS
+  write path as the auto-mode watcher on demand. Accepts an optional
+  list of relative paths; when omitted, fixes the entire project.
+  Prints one `FIXED` line per rewritten link (file:line, old → new)
+  and a summary of fixed / skipped-hash / skipped-dangling /
+  skipped-ambiguous counts.
+
+- **Trigger 2 in `reindex_file`.** `upsert_doc` now returns
+  `str | None` — the old path when a genuine doc move is detected.
+  `reindex_file` collects these and calls
+  `check_inbound_links_for_moved_doc` for each moved ID after the
+  normal link check pass.
+
+- **9 tests** covering: move-and-fix rewrites all inbound links; CAS
+  hash-mismatch drops the write; symlinked source stays a symlink; auto
+  mode excludes `reports/**`; dangling links skipped; ambiguous links
+  skipped; `scry links check` writes nothing; Trigger 2 rechecks on
+  move.
+
 ## [0.28.0] - 2026-12-14
 
 ### Added
