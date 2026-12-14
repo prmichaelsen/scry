@@ -194,9 +194,15 @@ class _Handler(FileSystemEventHandler):
     def on_moved(self, event: FileSystemEvent) -> None:
         if event.is_directory:
             return
-        if hasattr(event, "src_path") and event.src_path:
+        # Apply _excluded check on both paths — same gate as on_modified /
+        # on_created.  Without it, symlink-target paths (e.g. real paths under
+        # a watched symlink like agent/projects/scry → /mnt/ext/scry) bypass
+        # exclusion and flood the writer with "not in subpath" errors, because
+        # reindex_file() calls abs_path.relative_to(project_root) which raises
+        # ValueError for paths outside project_root.
+        if hasattr(event, "src_path") and event.src_path and not self._excluded(event.src_path):
             self.watcher.debounce_delete(event.src_path)
-        if hasattr(event, "dest_path") and event.dest_path:
+        if hasattr(event, "dest_path") and event.dest_path and not self._excluded(event.dest_path):
             self.watcher.debounce_modify(event.dest_path)
 
 
