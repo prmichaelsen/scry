@@ -4,6 +4,11 @@ from __future__ import annotations
 from scry.config import get_db
 from scry.service.query import run_query
 from scry.tools._common import serialize
+from scry.tools._staleness import (
+    STALE_THRESHOLD_SECS,
+    build_stale_warning,
+    read_watcher_heartbeat,
+)
 
 
 async def scry_sql(query: str) -> str:
@@ -64,9 +69,23 @@ async def scry_sql(query: str) -> str:
       scry__file_fts   — full-text search over file bodies (path, body); prefer scry_grep tool
 
     Returns JSON: {"results": [...], "row_count": N}
+
+    When the watcher heartbeat is stale (daemon alive but indexing stopped),
+    a "_scry_index_warning" field is prepended to the response.  This does
+    not affect "results" or "row_count" — it is an advisory only.
     """
     conn = get_db()
     try:
-        return serialize(run_query(conn, query))
+        result = run_query(conn, query)
     finally:
         conn.close()
+
+    # Check watcher staleness — advisory only, never raises.
+    try:
+        _, age_secs = read_watcher_heartbeat()
+        if age_secs is not None and age_secs >= STALE_THRESHOLD_SECS:
+            result["_scry_index_warning"] = build_stale_warning(age_secs)
+    except Exception:
+        pass
+
+    return serialize(result)

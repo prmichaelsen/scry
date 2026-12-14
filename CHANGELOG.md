@@ -4,6 +4,42 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-14
+
+### Added
+
+- **Watcher staleness alarm.** A stopped watcher (daemon alive but no
+  longer indexing) is now detectable within minutes rather than hours.
+
+  - `DaemonServer` starts a background `_HeartbeatThread` that writes
+    `.scry/runtime/watcher_heartbeat` with an ISO-8601 UTC timestamp
+    every 30 seconds.  The thread uses `threading.Event` for immediate
+    stop on shutdown.
+
+  - `scry_db_health` gains three new fields:
+    `watcher_alive_at` (ISO-8601 UTC string of the last heartbeat, or
+    null), `watcher_age_secs` (seconds since alive_at, or null), and
+    `watcher_status` ("ok" | "stale" | "absent").  When
+    `watcher_status == "stale"` (heartbeat > 120 s old) and the DB is
+    otherwise healthy, `status` is promoted to `"stale"` with a
+    remediation message.  `"stale"` is a new status value — do NOT
+    quarantine on stale (it is not corruption).
+
+  - `scry_sql` and `scry_grep` check the heartbeat file and add a
+    `_scry_index_warning` field to their responses when the watcher is
+    stale.  This is advisory only; `results` / `row_count` / `hits` are
+    unaffected.
+
+  - New shared helper `scry.tools._staleness` with
+    `read_watcher_heartbeat()`, `watcher_status_fields()`, and
+    `build_stale_warning()`.
+
+  - New config helper `get_heartbeat_path()` returns
+    `.scry/runtime/watcher_heartbeat`.
+
+  - 22 new tests in `tests/test_staleness.py` covering all new
+    code paths.
+
 ## [0.27.0] - 2026-12-14
 
 ### Fixed

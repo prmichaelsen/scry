@@ -39,6 +39,17 @@ def get_lock_path(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "runtime" / "lock"
 
 
+def get_heartbeat_path(project_root: Path | None = None) -> Path:
+    """Path to the watcher-heartbeat file.
+
+    The daemon writes an ISO-8601 UTC timestamp here every
+    WATCHER_HEARTBEAT_INTERVAL_SECS seconds while it is alive.
+    Consumers read this file to detect a stale (stopped) watcher.
+    Path: .scry/runtime/watcher_heartbeat
+    """
+    return get_scry_dir(project_root) / "runtime" / "watcher_heartbeat"
+
+
 def get_scripts_dir(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "scripts"
 

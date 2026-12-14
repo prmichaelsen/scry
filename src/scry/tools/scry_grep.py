@@ -4,6 +4,11 @@ from __future__ import annotations
 from scry.config import get_db
 from scry.service.grep import grep
 from scry.tools._common import serialize
+from scry.tools._staleness import (
+    STALE_THRESHOLD_SECS,
+    build_stale_warning,
+    read_watcher_heartbeat,
+)
 
 
 async def scry_grep(
@@ -58,6 +63,16 @@ async def scry_grep(
     """
     conn = get_db()
     try:
-        return serialize(grep(conn, query, kind=kind, status=status, path_glob=path_glob, limit=limit))
+        result = grep(conn, query, kind=kind, status=status, path_glob=path_glob, limit=limit)
     finally:
         conn.close()
+
+    # Check watcher staleness — advisory only, never raises.
+    try:
+        _, age_secs = read_watcher_heartbeat()
+        if age_secs is not None and age_secs >= STALE_THRESHOLD_SECS:
+            result["_scry_index_warning"] = build_stale_warning(age_secs)
+    except Exception:
+        pass
+
+    return serialize(result)

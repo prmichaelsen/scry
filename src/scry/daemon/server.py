@@ -43,14 +43,59 @@ import socket
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from scry import __version__
-from scry.config import get_db, get_db_path, get_project_root
+from scry.config import get_db, get_db_path, get_heartbeat_path, get_project_root
 from scry.daemon.client import get_daemon_lock_path, get_daemon_sock_path
 from scry.service.migration import run_migrations
 from scry.service.watcher import ScryWatcher
+
+# How often the daemon writes the watcher heartbeat (seconds).
+WATCHER_HEARTBEAT_INTERVAL_SECS: int = 30
+
+
+class _HeartbeatThread(threading.Thread):
+    """Background thread that writes a heartbeat timestamp on a fixed interval.
+
+    The daemon starts one of these; consumers (scry_db_health, scry_sql,
+    scry_grep) read the heartbeat file and report stale status when it has
+    not been updated for > STALE_THRESHOLD_SECS seconds.
+
+    Writing runs in a daemon thread so it does not delay os._exit().
+    Uses a threading.Event for sleep interruption: stop() sets the event,
+    which wakes the sleeping thread immediately instead of waiting out the
+    full interval.
+    """
+
+    def __init__(
+        self,
+        heartbeat_path: "Path",
+        interval_secs: int = WATCHER_HEARTBEAT_INTERVAL_SECS,
+    ) -> None:
+        super().__init__(name="scry-heartbeat", daemon=True)
+        self._path = heartbeat_path
+        self._interval = interval_secs
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        # Write once immediately on start, then every _interval seconds.
+        self._write()
+        while not self._stop_event.wait(self._interval):
+            self._write()
+
+    def _write(self) -> None:
+        try:
+            ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(ts, encoding="utf-8")
+        except Exception:
+            pass  # Never crash the daemon over a heartbeat write failure.
+
+    def stop(self) -> None:
+        self._stop_event.set()
 
 
 class DaemonServer:
@@ -80,6 +125,8 @@ class DaemonServer:
         # closing _write_conn.
         self._active_handlers: set[threading.Thread] = set()
         self._active_handlers_lock = threading.Lock()
+        # Heartbeat thread — started in start(), stopped in stop().
+        self._heartbeat_thread: "_HeartbeatThread | None" = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -108,6 +155,13 @@ class DaemonServer:
         # run_cold_scan=False: catch-up already ran above.
         self._watcher.start(run_cold_scan=False)
 
+        # Start heartbeat thread — writes .scry/runtime/watcher_heartbeat
+        # every WATCHER_HEARTBEAT_INTERVAL_SECS seconds so consumers can
+        # detect a stale (stopped) watcher.
+        hb_path = get_heartbeat_path(self._project_root)
+        self._heartbeat_thread = _HeartbeatThread(hb_path)
+        self._heartbeat_thread.start()
+
         # Register signal handlers for clean shutdown.
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
@@ -120,6 +174,10 @@ class DaemonServer:
         if self._stopped:
             return
         self._stopped = True
+
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.stop()
+            self._heartbeat_thread = None
 
         if self._watcher is not None:
             self._watcher.stop()

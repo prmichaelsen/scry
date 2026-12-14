@@ -5,6 +5,7 @@ import sqlite3
 
 from scry.config import get_db
 from scry.tools._common import serialize
+from scry.tools._staleness import watcher_status_fields
 
 
 _TRANSIENT_FRAGMENTS = ("database is locked", "disk i/o error")
@@ -48,7 +49,7 @@ async def scry_db_health() -> str:
 
     Returns JSON with these fields:
 
-      status           "ok" | "corrupt" | "locked"
+      status           "ok" | "corrupt" | "locked" | "stale"
       integrity        result of `PRAGMA integrity_check` (string), or
                        null when the probe could not run (e.g. locked)
       fts_probe        "ok" | "failed" | null — null means integrity_check
@@ -64,6 +65,15 @@ async def scry_db_health() -> str:
                        missing); null otherwise
       db_path          absolute path to the project.db file probed
       error            string explanation when status != "ok"; null otherwise
+      watcher_alive_at ISO-8601 UTC string of the daemon's last heartbeat,
+                       or null when no daemon is running (heartbeat file
+                       absent). The daemon writes this every 30 s.
+      watcher_age_secs seconds since watcher_alive_at (float), or null
+      watcher_status   "ok" | "stale" | "absent"
+                         ok:     daemon is running and recently active
+                         stale:  heartbeat not updated for > 120 s
+                                 (daemon alive but watcher likely stopped)
+                         absent: no heartbeat file found (daemon not running)
 
     Status semantics for substrate decisions:
 
@@ -76,14 +86,20 @@ async def scry_db_health() -> str:
       status="corrupt" DB failed `PRAGMA integrity_check` or could not
                        be opened as a SQLite database at all. Safe to
                        initiate auto-restore.
+      status="stale"   DB is healthy but the watcher heartbeat is too old
+                       (> 120 s). The index may be behind disk. Restart
+                       the daemon or run `scry_surface` to re-index.
+                       Do NOT quarantine on stale — it is not corruption.
 
     A status="ok" with doc_count=null and doc_count_error="no such
     table: scry__doc" is a fresh-and-unmigrated DB. Substrate should
     run migrations (or call `scry_surface`) rather than quarantine.
     """
-    from scry.config import get_db_path
+    from scry.config import get_db_path, get_project_root
 
-    db_path = get_db_path()
+    project_root = get_project_root()
+    db_path = get_db_path(project_root)
+    watcher_fields = watcher_status_fields(project_root)
     payload: dict = {
         "status": "ok",
         "integrity": None,
@@ -93,6 +109,7 @@ async def scry_db_health() -> str:
         "doc_count_error": None,
         "db_path": str(db_path),
         "error": None,
+        **watcher_fields,
     }
 
     try:
@@ -168,6 +185,18 @@ async def scry_db_health() -> str:
                 payload["status"] = "corrupt"
                 payload["error"] = str(exc)
 
+        # Upgrade to "stale" if DB is healthy but watcher is behind.
+        # Only overrides "ok" — corrupt/locked take priority.
+        if payload["status"] == "ok" and watcher_fields["watcher_status"] == "stale":
+            age = watcher_fields.get("watcher_age_secs") or 0
+            payload["status"] = "stale"
+            payload["error"] = (
+                f"Watcher heartbeat is {round(age)}s old (threshold: 120s). "
+                "The daemon is alive but may have stopped indexing. "
+                "Index may be behind disk. Restart the daemon or run "
+                "`scry_surface` to re-index. Do NOT quarantine — "
+                "this is not DB corruption."
+            )
         return serialize(payload)
     finally:
         try:
