@@ -5,11 +5,16 @@ Exactly one daemon per project.  On start:
      Kernel releases the lock automatically when the process dies, so
      kill -9 leaves no stale lock.
   2. Run migrations (creates project.db if absent).
-  3. Catch-up scan: index any files changed while the daemon was down
-     before accepting client connections (A1 §2.1 / FR12).
-  4. Start ScryWatcher (owns live-indexing; C4).
+  3. Bind the Unix socket early so clients can reach the daemon
+     immediately (even during the catch-up scan).  During the scan
+     the daemon is in "scanning" state: ping always succeeds; surface
+     and sink return a scanning error so callers can retry.
+  4. Catch-up scan: index any files changed while the daemon was down
+     (A1 §2.1 / FR12).  Runs in the background while the socket
+     accept-loop is already handling connections.
   5. Open the write connection (single write connection per project).
-  6. Listen on .scry/runtime/daemon.sock for client requests.
+  6. Start ScryWatcher (owns live-indexing; C4).
+  7. Mark scanning=False — write operations are now available.
 
 Supported methods (all via Unix-socket JSON protocol):
   ping    → {version, pid}
@@ -121,27 +126,52 @@ class DaemonServer:
         self._watcher: ScryWatcher | None = None
         self._server_sock: socket.socket | None = None
         self._stopped = False
+        # True during the catch-up scan — write methods return a scanning
+        # error so clients can retry.  Set to False once the scan completes
+        # and the write connection is open.
+        self._scanning = False
         # Track live handler threads so stop() can drain them before
         # closing _write_conn.
         self._active_handlers: set[threading.Thread] = set()
         self._active_handlers_lock = threading.Lock()
         # Heartbeat thread — started in start(), stopped in stop().
         self._heartbeat_thread: "_HeartbeatThread | None" = None
+        # Serve thread — accept loop started early so clients can reach
+        # the daemon during the catch-up scan.
+        self._serve_thread: "threading.Thread | None" = None
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Acquire lock, migrate, catch-up scan, start watcher, serve."""
+        """Acquire lock, migrate, bind socket early, catch-up scan, serve."""
         self._acquire_lock()
 
         # Migrations first so DB file exists before catch-up scan.
         run_migrations(db_path=self._db_path)
 
+        # Bind the socket before the catch-up scan so clients can connect
+        # immediately (e.g. connect_or_spawn's ping waits only 10 s).
+        # During the scan, write methods (surface, sink) return a scanning
+        # error; ping always succeeds.
+        self._scanning = True
+        self._bind_socket()
+
+        # Register signal handlers before starting the serve thread.
+        signal.signal(signal.SIGTERM, self._handle_signal)
+        signal.signal(signal.SIGINT, self._handle_signal)
+
+        # Start the accept loop in a background thread while the scan runs.
+        self._serve_thread = threading.Thread(
+            target=self._accept_loop,
+            daemon=False,
+            name="scry-serve",
+        )
+        self._serve_thread.start()
+
         # Catch-up scan: index files changed while daemon was down.
-        # This runs synchronously before we accept any client connections
-        # so clients always see a consistent index.
+        # Runs while the socket is already accepting connections.
         self._catch_up_scan()
 
         # Open write connection (single write conn for the daemon lifetime).
@@ -162,12 +192,12 @@ class DaemonServer:
         self._heartbeat_thread = _HeartbeatThread(hb_path)
         self._heartbeat_thread.start()
 
-        # Register signal handlers for clean shutdown.
-        signal.signal(signal.SIGTERM, self._handle_signal)
-        signal.signal(signal.SIGINT, self._handle_signal)
+        # Mark ready — write methods are now available.
+        self._scanning = False
 
-        # Serve (blocks until stop() is called).
-        self._serve()
+        # Block until stop() is called (the serve thread runs until then).
+        if self._serve_thread is not None:
+            self._serve_thread.join()
 
     def stop(self) -> None:
         """Clean shutdown: drain handlers, checkpoint WAL, close conns, release lock."""
@@ -223,6 +253,12 @@ class DaemonServer:
             self._sock_path.unlink(missing_ok=True)
         except Exception:
             pass
+
+        # Wait for the accept loop thread to exit (it breaks on OSError
+        # when _server_sock is closed above).
+        if self._serve_thread is not None and self._serve_thread.is_alive():
+            self._serve_thread.join(timeout=3.0)
+            self._serve_thread = None
 
         # Release flock (also released automatically by OS on process exit).
         if self._lock_fd is not None:
@@ -291,8 +327,14 @@ class DaemonServer:
     # Private: Unix socket server
     # ------------------------------------------------------------------
 
-    def _serve(self) -> None:
-        """Accept connections on the Unix socket and handle requests."""
+    def _bind_socket(self) -> None:
+        """Create the Unix socket, bind, and start listening.
+
+        Called early in start() — before the catch-up scan — so that
+        connect_or_spawn() callers can reach the daemon immediately via
+        ping.  Write methods (surface, sink) remain unavailable until
+        _scanning is set to False after the scan completes.
+        """
         self._sock_path.parent.mkdir(parents=True, exist_ok=True)
         # Remove stale socket file (left by an unclean shutdown).
         try:
@@ -311,6 +353,12 @@ class DaemonServer:
             flush=True,
         )
 
+    def _accept_loop(self) -> None:
+        """Accept connections and dispatch them to handler threads.
+
+        Runs in a background thread started before the catch-up scan.
+        Exits when _stopped is True or the server socket is closed.
+        """
         while not self._stopped:
             try:
                 client_sock, _ = self._server_sock.accept()
@@ -358,7 +406,27 @@ class DaemonServer:
         params = request.get("params") or {}
         try:
             if method == "ping":
-                return {"ok": True, "result": {"version": __version__, "pid": os.getpid()}}
+                return {
+                    "ok": True,
+                    "result": {
+                        "version": __version__,
+                        "pid": os.getpid(),
+                        "scanning": self._scanning,
+                    },
+                }
+
+            # Write methods require the catch-up scan to have completed
+            # and the write connection to be open.
+            if self._scanning and method in ("surface", "sink"):
+                return {
+                    "ok": False,
+                    "scanning": True,
+                    "error": (
+                        "daemon is running a catch-up scan; "
+                        "write operations are not yet available. "
+                        "Retry in a few seconds."
+                    ),
+                }
 
             elif method == "surface":
                 from scry.service.surface import surface

@@ -25,6 +25,7 @@ import queue
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -36,6 +37,7 @@ from scry.config import (
     EXCLUDED_DIRS,
     get_db,
     get_db_path,
+    get_index_heartbeat_path,
     get_lock_path,
     get_project_root,
 )
@@ -237,11 +239,15 @@ class ScryWatcher:
         # Guards against scheduling more than one pending rescan at a time.
         self._rescan_pending = False
         self._rescan_lock = threading.Lock()
+        # Path to the index-activity heartbeat file (set in start()).
+        self._index_hb_path: Optional[Path] = None
 
     def start(self, run_cold_scan: bool = True) -> None:
         self.is_primary = self.lock.claim()
         if not self.is_primary:
             return
+        # Resolve index heartbeat path once so _write_index_heartbeat() is fast.
+        self._index_hb_path = get_index_heartbeat_path(self.project_root)
         # Start the serial writer thread before the observer so events are
         # never enqueued into an un-drained queue.
         self._writer_thread = threading.Thread(
@@ -421,6 +427,22 @@ class ScryWatcher:
             print(f"[scry watcher] scheduling full rescan: {reason}", file=sys.stderr)
         self._write_queue.put(("rescan", ""))
 
+    def _write_index_heartbeat(self) -> None:
+        """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
+
+        Called by _writer_loop after each successful DB write so consumers
+        can distinguish "daemon alive but not indexing" from "daemon alive
+        and actively indexing".  Never raises — a failed write is ignored.
+        """
+        if self._index_hb_path is None:
+            return
+        try:
+            ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._index_hb_path.parent.mkdir(parents=True, exist_ok=True)
+            self._index_hb_path.write_text(ts, encoding="utf-8")
+        except Exception:
+            pass
+
     def _writer_loop(self) -> None:
         """Single background thread: drain _write_queue with one persistent connection.
 
@@ -447,20 +469,24 @@ class ScryWatcher:
                         path = Path(path_str)
                         if path.exists() and path.is_file():
                             reindex_file(conn, path, self.project_root)
+                            self._write_index_heartbeat()
                     elif kind == "delete":
                         try:
                             rel = str(Path(path_str).relative_to(self.project_root))
                             handle_file_deletion(conn, rel)
+                            self._write_index_heartbeat()
                         except ValueError:
                             pass
                     elif kind == "subtree_delete":
                         # path_str is already a relative prefix (ends with /)
                         handle_subtree_deletion(conn, path_str)
+                        self._write_index_heartbeat()
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         surface(conn, project_root=self.project_root, force=False)
                         with self._rescan_lock:
                             self._rescan_pending = False
+                        self._write_index_heartbeat()
                     # Drain any stale modify/delete events that were enqueued
                     # before the rescan ran — they are now covered by the rescan.
                     # We do NOT drain here because the events may refer to files

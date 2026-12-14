@@ -50,6 +50,19 @@ def get_heartbeat_path(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "runtime" / "watcher_heartbeat"
 
 
+def get_index_heartbeat_path(project_root: Path | None = None) -> Path:
+    """Path to the index-activity heartbeat file.
+
+    ScryWatcher._writer_loop writes an ISO-8601 UTC timestamp here after
+    each successful DB write (modify, delete, rescan).  Consumers compare
+    this with watcher_heartbeat to detect the failure mode where the daemon
+    process is alive (fresh watcher_heartbeat) but the _writer_loop has
+    stopped indexing file events.
+    Path: .scry/runtime/index_heartbeat
+    """
+    return get_scry_dir(project_root) / "runtime" / "index_heartbeat"
+
+
 def get_scripts_dir(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "scripts"
 

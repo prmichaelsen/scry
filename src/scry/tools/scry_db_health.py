@@ -5,7 +5,7 @@ import sqlite3
 
 from scry.config import get_db
 from scry.tools._common import serialize
-from scry.tools._staleness import watcher_status_fields
+from scry.tools._staleness import INDEX_STALE_THRESHOLD_SECS, index_status_fields, watcher_status_fields
 
 
 _TRANSIENT_FRAGMENTS = ("database is locked", "disk i/o error")
@@ -74,6 +74,17 @@ async def scry_db_health() -> str:
                          stale:  heartbeat not updated for > 120 s
                                  (daemon alive but watcher likely stopped)
                          absent: no heartbeat file found (daemon not running)
+      index_alive_at   ISO-8601 UTC string of the last DB write by the
+                       _writer_loop, or null when no index write has
+                       occurred this daemon session.
+      index_age_secs   seconds since index_alive_at (float), or null
+      index_status     "ok" | "stale" | "absent"
+                         ok:     index was written recently
+                         stale:  no DB write for > 600 s while the watcher
+                                 heartbeat is fresh — the write path may
+                                 have stalled; restart the daemon
+                         absent: no index_heartbeat file yet (normal on a
+                                 fresh daemon start before the first write)
 
     Status semantics for substrate decisions:
 
@@ -87,9 +98,12 @@ async def scry_db_health() -> str:
                        be opened as a SQLite database at all. Safe to
                        initiate auto-restore.
       status="stale"   DB is healthy but the watcher heartbeat is too old
-                       (> 120 s). The index may be behind disk. Restart
-                       the daemon or run `scry_surface` to re-index.
-                       Do NOT quarantine on stale — it is not corruption.
+                       (> 120 s), OR the watcher heartbeat is fresh but
+                       the index has not been written for > 600 s (write
+                       path stalled).  The index may be behind disk.
+                       Restart the daemon or run `scry_surface` to
+                       re-index.  Do NOT quarantine on stale — it is
+                       not DB corruption.
 
     A status="ok" with doc_count=null and doc_count_error="no such
     table: scry__doc" is a fresh-and-unmigrated DB. Substrate should
@@ -100,6 +114,7 @@ async def scry_db_health() -> str:
     project_root = get_project_root()
     db_path = get_db_path(project_root)
     watcher_fields = watcher_status_fields(project_root)
+    index_fields = index_status_fields(project_root)
     payload: dict = {
         "status": "ok",
         "integrity": None,
@@ -110,6 +125,7 @@ async def scry_db_health() -> str:
         "db_path": str(db_path),
         "error": None,
         **watcher_fields,
+        **index_fields,
     }
 
     try:
@@ -185,7 +201,7 @@ async def scry_db_health() -> str:
                 payload["status"] = "corrupt"
                 payload["error"] = str(exc)
 
-        # Upgrade to "stale" if DB is healthy but watcher is behind.
+        # Upgrade to "stale" if DB is healthy but watcher heartbeat is old.
         # Only overrides "ok" — corrupt/locked take priority.
         if payload["status"] == "ok" and watcher_fields["watcher_status"] == "stale":
             age = watcher_fields.get("watcher_age_secs") or 0
@@ -197,6 +213,28 @@ async def scry_db_health() -> str:
                 "`scry_surface` to re-index. Do NOT quarantine — "
                 "this is not DB corruption."
             )
+
+        # Upgrade to "stale" if watcher heartbeat is fresh but the index
+        # write path has been silent for too long — the _writer_loop may
+        # have stalled.  Requires both: watcher ok (daemon alive) AND
+        # index stale (write path silent > INDEX_STALE_THRESHOLD_SECS).
+        if (
+            payload["status"] == "ok"
+            and watcher_fields["watcher_status"] == "ok"
+            and index_fields["index_status"] == "stale"
+        ):
+            index_age = index_fields.get("index_age_secs") or 0
+            payload["status"] = "stale"
+            payload["error"] = (
+                f"Index write path appears stalled: last DB write was "
+                f"{round(index_age)}s ago (threshold: {INDEX_STALE_THRESHOLD_SECS}s) "
+                "while the watcher heartbeat is fresh. "
+                "The daemon is alive but the _writer_loop may not be "
+                "processing file events. "
+                "Restart the daemon or run `scry_surface` to re-index. "
+                "Do NOT quarantine — this is not DB corruption."
+            )
+
         return serialize(payload)
     finally:
         try:

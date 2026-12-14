@@ -30,11 +30,12 @@ def _migrated_db(path: Path) -> None:
 
 
 def _call_health(db_path: Path) -> dict:
-    """Invoke scry_db_health against a custom DB path. Returns parsed JSON."""
-    # The tool calls scry.config.get_db() with no args, which uses
-    # get_db_path() under the hood. Patch both to return our test path.
-    real_get_db = sqlite3.connect
+    """Invoke scry_db_health against a custom DB path. Returns parsed JSON.
 
+    Patches get_project_root so that watcher/index heartbeat lookups use
+    ``db_path.parent`` as the project root (where no heartbeat files exist),
+    keeping tests isolated from the real running daemon.
+    """
     def _fake_get_db():
         conn = sqlite3.connect(str(db_path), timeout=30)
         conn.execute("PRAGMA journal_mode = WAL")
@@ -42,8 +43,16 @@ def _call_health(db_path: Path) -> dict:
         conn.row_factory = sqlite3.Row
         return conn
 
+    # Point heartbeat lookups at non-existent files under tmp so tests
+    # don't accidentally pick up the real running daemon's heartbeats.
+    absent_hb = db_path.parent / ".scry" / "runtime" / "watcher_heartbeat"
+    absent_idx_hb = db_path.parent / ".scry" / "runtime" / "index_heartbeat"
+
     with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
-         patch("scry.config.get_db_path", return_value=db_path):
+         patch("scry.config.get_db_path", return_value=db_path), \
+         patch("scry.config.get_project_root", return_value=db_path.parent), \
+         patch("scry.tools._staleness.get_heartbeat_path", return_value=absent_hb), \
+         patch("scry.tools._staleness.get_index_heartbeat_path", return_value=absent_idx_hb):
         out = _run(scry_db_health())
     return json.loads(out)
 

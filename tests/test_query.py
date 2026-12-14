@@ -1,7 +1,7 @@
 """scry_sql tests (FR15, FR16)."""
 from __future__ import annotations
 
-from scry.service.query import run_query, validate_query
+from scry.service.query import _strip_string_literals, run_query, validate_query
 
 
 def test_select_passes():
@@ -68,3 +68,81 @@ def test_no_such_column_generic_returns_hint(conn):
     assert "no such column" in out["error"]
     # Generic hint points to the schema
     assert "scry__doc_tag" in out["error"] or "schema" in out["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# String-literal stripping (FR: mutator keywords in quoted values pass)
+# ---------------------------------------------------------------------------
+
+class TestStripStringLiterals:
+    def test_no_literals(self):
+        assert _strip_string_literals("SELECT 1") == "SELECT 1"
+
+    def test_simple_literal_replaced_with_space(self):
+        result = _strip_string_literals("'hello'")
+        assert result.strip() == ""
+
+    def test_literal_with_mutator_keyword_removed(self):
+        # The word REINDEX inside a string literal must be stripped.
+        sql = "WHERE summary LIKE '%reindex%'"
+        result = _strip_string_literals(sql)
+        assert "REINDEX" not in result.upper()
+        assert "reindex" not in result.lower()
+
+    def test_escaped_single_quote_inside_literal(self):
+        # '' inside a string is an escaped quote — stay inside the literal.
+        sql = "WHERE name = 'it''s alive'"
+        result = _strip_string_literals(sql)
+        assert "alive" not in result
+        assert "WHERE name =" in result
+
+    def test_multiple_literals(self):
+        sql = "WHERE a = 'update' OR b = 'delete'"
+        result = _strip_string_literals(sql)
+        assert "update" not in result
+        assert "delete" not in result
+        assert "WHERE a =" in result
+
+    def test_unclosed_literal_consumes_rest(self):
+        # Malformed SQL — unclosed string is treated as a literal to the end.
+        sql = "SELECT 'unclosed"
+        result = _strip_string_literals(sql)
+        assert "unclosed" not in result
+        assert "SELECT" in result
+
+
+class TestValidateQueryStringLiterals:
+    """validate_query must NOT reject queries whose literals happen to contain
+    mutator keywords."""
+
+    def test_like_reindex_passes(self):
+        q = "SELECT id FROM scry__doc WHERE summary LIKE '%reindex%'"
+        assert validate_query(q) is None
+
+    def test_like_update_passes(self):
+        q = "SELECT id FROM scry__doc WHERE summary LIKE '%update%'"
+        assert validate_query(q) is None
+
+    def test_like_delete_passes(self):
+        q = "SELECT id FROM scry__doc WHERE id LIKE '%delete%'"
+        assert validate_query(q) is None
+
+    def test_like_create_passes(self):
+        q = "SELECT id FROM scry__doc WHERE summary LIKE '%create table%'"
+        assert validate_query(q) is None
+
+    def test_real_mutator_still_rejected(self):
+        # A real REINDEX statement (not inside a string) must still be rejected.
+        assert validate_query("REINDEX scry__doc_fts") is not None
+
+    def test_real_delete_still_rejected(self):
+        assert validate_query("DELETE FROM scry__doc") is not None
+
+    def test_mutator_in_comment_still_passes(self):
+        # Existing test: comment hiding a mutator should pass (SELECT is real).
+        assert validate_query("SELECT 1 -- DELETE FROM x") is None
+
+    def test_escaped_quote_literal_with_keyword_passes(self):
+        # Keyword inside a string with an escaped quote must still pass.
+        q = "SELECT id FROM scry__doc WHERE summary LIKE '%it''s a create%'"
+        assert validate_query(q) is None

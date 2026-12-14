@@ -164,8 +164,14 @@ def test_db_health_reports_fts_probe_ok_on_migrated_db(tmp_path):
         c.row_factory = sqlite3.Row
         return c
 
+    absent_hb = db.parent / ".scry" / "runtime" / "watcher_heartbeat"
+    absent_idx_hb = db.parent / ".scry" / "runtime" / "index_heartbeat"
+
     with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
-         patch("scry.config.get_db_path", return_value=db):
+         patch("scry.config.get_db_path", return_value=db), \
+         patch("scry.config.get_project_root", return_value=db.parent), \
+         patch("scry.tools._staleness.get_heartbeat_path", return_value=absent_hb), \
+         patch("scry.tools._staleness.get_index_heartbeat_path", return_value=absent_idx_hb):
         out = _run(scry_db_health())
 
     result = json.loads(out)
