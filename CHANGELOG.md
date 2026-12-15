@@ -4,6 +4,111 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.35.0] - 2026-12-15
+
+### Fixed
+
+- **inotify overflow recovery.** `ScryWatcher._on_overflow()` now schedules
+  a coalesced `surface()` rescan after a configurable backoff (default 10 s)
+  whenever the kernel inotify queue overflows. Multiple overflow signals
+  within the backoff window are debounced into one rescan via a timer reset.
+  `_schedule_rescan()`'s `_rescan_pending` flag prevents stacking. The
+  watcher resumes indexing correctly after a flood rather than stalling.
+
+- **Overflow filter runs in Python, not in kernel.** `exclude_filenames`
+  (v0.34.0) filters events after watchdog has already read them from the
+  kernel queue. The kernel still queues one event per write to files in
+  watched directories, so the kernel queue can still fill. `_on_overflow()`
+  ensures recovery works on any project without depending on `exclude_filenames`
+  being configured.
+
+### Added
+
+- **`ScryWatcher._on_overflow()`** — public API for triggering overflow
+  recovery (also called by watchdog's `on_error` handler). Increments
+  `_overflow_count`, logs the event, and schedules a backoff-delayed rescan.
+- **`ScryWatcher.overflow_backoff_s`** — constructor parameter (default 10 s).
+  Set to a small value (e.g. 0.3 s) in tests for speed.
+- **`on_error` in `_Handler`** — wires watchdog emitter errors to `_on_overflow()`.
+- **Overflow + rescan logging** — daemon log now records each overflow event
+  (`inotify overflow #N detected`) and each rescan completion
+  (`rescan complete (after N overflow event(s))`).
+- **3 new tests** in `TestOverflowRecovery`:
+  - Recovery rescan indexes a missed file after simulated overflow.
+  - 5 rapid overflow signals produce at most one pending rescan.
+  - 200 unmarked events before a marked file: marker is indexed.
+
+### Tuning note
+
+On Linux, `fs.inotify.max_queued_events` defaults to 16 384. Projects with
+many concurrent writers (e.g. 150+ agent tracks each writing operational
+files every minute) can exhaust this. If overflow recovery rescans run
+frequently, consider raising the limit:
+
+```
+echo fs.inotify.max_queued_events=524288 | sudo tee /etc/sysctl.d/99-inotify.conf
+sudo sysctl -p
+```
+
+This is optional tuning; `_on_overflow()` handles the recovery path without it.
+
+## [0.34.0] - 2026-12-15
+
+### Fixed
+
+- **Persistent inotify overflow on multi-agent projects.** On projects with
+  150+ active tracks (reflection), the dispatch cycle writes small operational
+  files to 150+ track directories every minute. This floods the kernel inotify
+  queue (default 16 384 events), causing watchdog to reconcile all 25+ watched
+  paths — a reconciliation that takes longer than the queue refills, creating
+  a perpetual overflow feedback loop. `[watch] exclude_filenames` in
+  `config.toml` lets projects list these high-frequency filenames. Matching
+  files are skipped in Python before reaching the write queue, reducing
+  per-event cost and preventing the overflow threshold from being reached on
+  the reflection project.
+
+### Added
+
+- **`ScryWatcher._exclude_filenames`** — `frozenset` of filenames to silently
+  ignore, loaded from `[watch] exclude_filenames` in `config.toml`. An empty
+  set by default; affects no existing behavior unless configured.
+- **`TestExcludeFilenames`** test class — 2 tests covering exclusion behavior
+  and default-empty invariant.
+
+## [0.33.0] - 2026-12-15
+
+### Fixed
+
+- **Perpetual-rescan stall.** v0.30.0 triggered a full `surface()` rescan
+  when the write queue hit 256 items. On large projects, that rescan took
+  ~15 min; queued events accumulated during the scan and immediately
+  re-triggered the threshold on completion. The queue now drains normally
+  without an overflow-to-rescan shortcut. Kernel-level `IN_Q_OVERFLOW`
+  recovery was not addressed in this release (see v0.35.0).
+
+## [0.32.0] - 2026-12-15
+
+### Fixed
+
+- **Index freshness regression.** `scry_db_health` reported `ok` even when
+  the index was stale. Additional freshness checks and SQL guard tightening
+  reduce false-positive health reports.
+- **Early socket bind.** Daemon socket is bound before migrations run so
+  the MCP client's 30 s handshake timeout starts after the socket is
+  reachable, not before.
+
+## [0.31.0] - 2026-12-14
+
+### Fixed
+
+- **`on_moved` missing exclusion gate.** `_Handler.on_moved()` lacked the
+  `_excluded()` check present on `on_modified` and `on_created`. Symlink-
+  target paths (e.g. real paths under `agent/projects/scry → /mnt/ext/scry`)
+  bypassed exclusion and flooded the writer with `ValueError: not in subpath`
+  errors. Added `_excluded()` checks for both `src_path` and `dest_path`.
+
 ## [0.30.0] - 2026-12-14
 
 ### Fixed
