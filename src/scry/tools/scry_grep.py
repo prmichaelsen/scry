@@ -1,7 +1,7 @@
 """scry_grep MCP tool — full-text search over indexed file bodies."""
 from __future__ import annotations
 
-from scry.config import get_db
+from scry.config import get_db_readonly
 from scry.service.grep import grep
 from scry.tools._common import serialize
 from scry.tools._staleness import (
@@ -61,7 +61,7 @@ async def scry_grep(
       - scry__file is populated during scry_surface; call that first if
         results are empty on a fresh DB.
     """
-    conn = get_db()
+    conn = get_db_readonly()
     try:
         result = grep(conn, query, kind=kind, status=status, path_glob=path_glob, limit=limit)
     finally:

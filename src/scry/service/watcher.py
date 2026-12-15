@@ -729,14 +729,23 @@ class ScryWatcher:
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count
-                        surface(conn, project_root=self.project_root, force=False)
-                        with self._rescan_lock:
-                            self._rescan_pending = False
-                        _msg = "rescan complete"
-                        if _n_overflow > 0:
-                            _msg += f" (after {_n_overflow} overflow event(s))"
-                        print(f"[scry watcher] {_msg}", file=sys.stderr)
-                        self._write_index_heartbeat()
+                        try:
+                            surface(conn, project_root=self.project_root, force=False)
+                            _msg = "rescan complete"
+                            if _n_overflow > 0:
+                                _msg += f" (after {_n_overflow} overflow event(s))"
+                            print(f"[scry watcher] {_msg}", file=sys.stderr)
+                            self._write_index_heartbeat()
+                        finally:
+                            # Always clear _rescan_pending, even on failure.
+                            # Without this, a failed surface() leaves
+                            # _rescan_pending=True forever, silently blocking
+                            # all future overflow rescans. The watcher then
+                            # stops catching up on missed events indefinitely
+                            # — heartbeat stays fresh (written by other events)
+                            # but new writes are never indexed.  (v0.42.0 fix)
+                            with self._rescan_lock:
+                                self._rescan_pending = False
                 except Exception as exc:
                     # Reset the connection after any error so the writer loop
                     # can continue processing subsequent events.

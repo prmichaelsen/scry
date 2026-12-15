@@ -1,7 +1,7 @@
 """scry_sql MCP tool — read-only SQL gateway."""
 from __future__ import annotations
 
-from scry.config import get_db
+from scry.config import get_db_readonly
 from scry.service.query import run_query
 from scry.tools._common import serialize
 from scry.tools._staleness import (
@@ -74,7 +74,7 @@ async def scry_sql(query: str) -> str:
     a "_scry_index_warning" field is prepended to the response.  This does
     not affect "results" or "row_count" — it is an advisory only.
     """
-    conn = get_db()
+    conn = get_db_readonly()
     try:
         result = run_query(conn, query)
     finally:
