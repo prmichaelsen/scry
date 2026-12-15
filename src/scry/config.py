@@ -295,6 +295,36 @@ def get_watch_exclude_filenames(project_root: Path | None = None) -> frozenset[s
     return frozenset(str(n) for n in names if isinstance(n, str))
 
 
+def get_periodic_rescan_s(project_root: Path | None = None) -> int:
+    """Read [watch] periodic_rescan_s from config.toml.
+
+    Returns the interval (in seconds) between automatic full rescans triggered
+    by the daemon's background timer.  When non-zero, the daemon schedules a
+    ``surface(force=False)`` every ``periodic_rescan_s`` seconds regardless of
+    inotify overflow signals.
+
+    This is the primary mechanism for indexing changes in directories listed in
+    ``exclude_dirs``: those directories have no inotify watches, so changes are
+    only detected during a full rescan.  Set this to a value shorter than the
+    health-probe timeout (120 s) to ensure excluded directories like
+    ``agent/runtime/tracks`` stay indexed with acceptable latency.
+
+    Example config.toml entry::
+
+        [watch]
+        periodic_rescan_s = 60   # rescan every 60 s for excluded-dir coverage
+
+    Returns 0 (disabled) when the section or key is absent.
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    try:
+        v = int(watch.get("periodic_rescan_s", 0))
+    except (TypeError, ValueError):
+        v = 0
+    return max(0, v)
+
+
 def _write_link_fix_config_error(
     conn: "sqlite3.Connection",
     message: str,

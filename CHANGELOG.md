@@ -6,6 +6,32 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-15
+
+### Fixed
+
+- **`_setup_existing_symlink_observers()` now respects `exclude_dirs`.**
+  When `agent/projects` (or any parent path) is in `exclude_dirs`, the
+  daemon no longer adds recursive inotify watches for the 20+ linked
+  project directories. Previously, even with `agent/runtime/tracks`
+  excluded, `_setup_existing_symlink_observers()` unconditionally
+  registered recursive watches for all symlink targets (iris, stagebase,
+  agentbase, etc.), exhausting ~77 000 of the 250 108 available inotify
+  watches and pinning CPU at 95% for 10+ minutes during watch registration.
+  Add `"agent/projects"` to `exclude_dirs` in `config.toml` to suppress
+  this. The cold scan on startup still indexes linked project files; only
+  live-watch coverage is dropped (each linked project has its own daemon).
+
+### Added
+
+- **`[watch] periodic_rescan_s` config option.** When set, the daemon
+  arms a background timer that calls `surface(force=False)` every N
+  seconds. This provides indexing coverage for directories in
+  `exclude_dirs` that have no inotify watches. Set to a value below the
+  health-probe timeout (120 s) to ensure the scry-health-monitor canary
+  file (at `agent/runtime/tracks/scry-health-monitor/canary.md`) is
+  indexed within the probe window. Example: `periodic_rescan_s = 60`.
+
 ## [0.47.0] - 2026-12-15
 
 ### Added

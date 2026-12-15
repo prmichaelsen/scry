@@ -145,6 +145,7 @@ from scry.config import (
     get_db_path,
     get_index_heartbeat_path,
     get_lock_path,
+    get_periodic_rescan_s,
     get_project_root,
     get_watch_exclude_dirs,
     get_watch_exclude_filenames,
@@ -375,6 +376,7 @@ class ScryWatcher:
         exclude_filenames: Optional[frozenset] = None,
         exclude_dirs: Optional[frozenset] = None,
         overflow_backoff_s: float = _OVERFLOW_BACKOFF_S,
+        periodic_rescan_s: Optional[int] = None,
     ) -> None:
         self.project_root = project_root or get_project_root()
         self.db_path = db_path or get_db_path()
@@ -438,6 +440,16 @@ class ScryWatcher:
         self._overflow_count: int = 0
         self._overflow_timer: Optional[threading.Timer] = None
         self._overflow_timer_lock = threading.Lock()
+        # Periodic rescan interval (v0.47.1): when > 0, a background timer
+        # fires surface(force=False) every N seconds so excluded directories
+        # (which have no inotify watches) stay indexed with bounded latency.
+        # None → load from config [watch] periodic_rescan_s.
+        self._periodic_rescan_s: int = (
+            get_periodic_rescan_s(self.project_root)
+            if periodic_rescan_s is None
+            else max(0, int(periodic_rescan_s))
+        )
+        self._periodic_rescan_timer: Optional[threading.Timer] = None
 
     def _schedule_watches(self, handler: "_Handler") -> None:
         """Register inotify watches on the project tree.
@@ -612,12 +624,32 @@ class ScryWatcher:
             t = threading.Thread(target=self.cold_scan, daemon=True, name="scry-cold-scan")
             t.start()
             self.cold_scan_thread = t
+        # Arm periodic rescan timer (v0.47.1): catches changes in excluded
+        # directories that have no inotify watches.
+        self._start_periodic_rescan()
 
     def _setup_existing_symlink_observers(self) -> None:
-        """DR11: At startup, schedule observers for any existing directory symlinks."""
+        """DR11: At startup, schedule observers for any existing directory symlinks.
+
+        Skipped when ``agent/projects`` (or any ancestor of it) is in
+        ``_exclude_dirs``.  Adding recursive inotify watches on 20+ linked
+        projects (each with node_modules/, .git/, etc.) exhausts
+        ``fs.inotify.max_user_watches`` and pins CPU at 90-95% while the
+        kernel registers tens of thousands of watches.  Excluding
+        ``agent/projects`` from ``exclude_dirs`` prevents both the depth-2
+        watch in ``_schedule_watches()`` and this symlink-observer setup.
+        """
         projects_dir = self.project_root / "agent" / "projects"
         if not projects_dir.is_dir():
             return
+        # Skip if the projects directory itself is in exclude_dirs.
+        if self._exclude_dirs:
+            projects_rel = "agent/projects"
+            if any(
+                projects_rel == e or projects_rel.startswith(e + "/")
+                for e in self._exclude_dirs
+            ):
+                return
         for entry in projects_dir.iterdir():
             if entry.is_symlink() and entry.is_dir():
                 self._schedule_for_symlink(str(entry))
@@ -696,6 +728,10 @@ class ScryWatcher:
         if self._stopped:
             return
         self._stopped = True
+        # Cancel periodic rescan timer first (may re-arm if not stopped).
+        if self._periodic_rescan_timer is not None:
+            self._periodic_rescan_timer.cancel()
+            self._periodic_rescan_timer = None
         # Cancel any pending overflow-recovery timer before stopping the
         # observer so the timer callback cannot fire on a stopped watcher.
         with self._overflow_timer_lock:
@@ -821,6 +857,31 @@ class ScryWatcher:
         with self._overflow_timer_lock:
             self._overflow_timer = None
         self._schedule_rescan(reason)
+
+    def _start_periodic_rescan(self) -> None:
+        """Arm the periodic-rescan timer (no-op when interval is 0 or not primary)."""
+        if self._periodic_rescan_s <= 0 or not self.is_primary or self._stopped:
+            return
+        self._periodic_rescan_timer = threading.Timer(
+            self._periodic_rescan_s,
+            self._periodic_rescan_callback,
+        )
+        self._periodic_rescan_timer.daemon = True
+        self._periodic_rescan_timer.start()
+
+    def _periodic_rescan_callback(self) -> None:
+        """Periodic timer fired: schedule a rescan and re-arm.
+
+        Runs every ``_periodic_rescan_s`` seconds as long as the daemon is
+        primary and not stopped.  The rescan is enqueued at priority 0 (same
+        as overflow rescans) so it runs before any pending modify events.
+        Primary use-case: catch changes in ``exclude_dirs`` directories that
+        have no inotify watches (e.g. ``agent/runtime/tracks``).
+        """
+        if self._stopped:
+            return
+        self._schedule_rescan("periodic rescan (exclude_dirs coverage)")
+        self._start_periodic_rescan()  # re-arm
 
     def _write_index_heartbeat(self) -> None:
         """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
