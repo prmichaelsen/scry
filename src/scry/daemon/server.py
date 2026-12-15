@@ -298,10 +298,16 @@ class DaemonServer:
             ).fetchone()
             print(
                 f"[scry daemon] startup WAL checkpoint: "
-                f"rc={rc} log={log_pages} checkpointed={ckpt_pages}"
+                f"rc={rc} log={log_pages} checkpointed={ckpt_pages}",
+                file=sys.stderr,
+                flush=True,
             )
         except Exception as exc:
-            print(f"[scry daemon] startup WAL checkpoint failed (non-fatal): {exc}")
+            print(
+                f"[scry daemon] startup WAL checkpoint failed (non-fatal): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Bind the socket before the catch-up scan so clients can connect
         # immediately (e.g. connect_or_spawn's ping waits only 10 s).
