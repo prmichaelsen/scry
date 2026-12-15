@@ -747,7 +747,17 @@ class ScryWatcher:
         # (overflow arrives via _Handler.on_error / on_events_lost instead).
         if isinstance(self._observer, SingleFdInotifyObserver):
             self._observer.overflow_callback = self._on_overflow
-        self._schedule_watches(_Handler(self))
+        # Start the reader thread BEFORE registering watches so the kernel-queue
+        # is drained as events arrive.  With SingleFdInotifyObserver, the inotify
+        # fd is opened in __init__ and watches are added immediately by schedule().
+        # If the reader thread starts AFTER watches are registered, any events that
+        # arrive during the registration window (e.g. from an ongoing dispatch
+        # cycle) accumulate in the kernel queue.  On a 150-track project with
+        # ~4800 events/s peak, the 16384-event kernel queue can overflow in <4 s —
+        # well within the time it takes to register 941 watches.  An IN_Q_OVERFLOW
+        # event sitting in the queue triggers a spurious full-project rescan (~10 min
+        # at 90% CPU) the moment the reader thread starts.  Starting the reader
+        # thread first prevents the overflow entirely.
         try:
             self._observer.start()
         except OSError as exc:
@@ -757,6 +767,7 @@ class ScryWatcher:
                 file=sys.stderr,
             )
             self._observer = None
+        self._schedule_watches(_Handler(self))
         # DR11: schedule observers for any existing symlinks under agent/projects/
         self._setup_existing_symlink_observers()
         # v0.49.0: targeted per-track watches for watch_track_tree_dirs paths.
