@@ -20,9 +20,7 @@ Serial-writer architecture (v0.30.0):
   256 items; this caused a perpetual-rescan stall: the rescan took ~15 min,
   queued events accumulated, and the queue immediately overflowed again when
   the rescan finished.  The overflow-to-rescan shortcut is now removed — the
-  queue drains normally.  Kernel-level inotify queue overflow (IN_Q_OVERFLOW)
-  is handled separately via ``_schedule_rescan()``, which may be called from
-  an ``on_error`` handler in a future version.
+  queue drains normally.
 
   Filename exclusion (v0.34.0):
   High-frequency operational files that never carry @scry.entry markers (e.g.
@@ -31,11 +29,25 @@ Serial-writer architecture (v0.30.0):
   ``[watch] exclude_filenames``.  On multi-agent projects with 150+ active
   tracks, the dispatch cycle writes these files simultaneously every minute,
   flooding the kernel inotify event queue (default 16 384 events) and causing
-  IN_Q_OVERFLOW.  watchdog responds to IN_Q_OVERFLOW by reconciling all 25+
-  watched paths — but the reconciliation itself takes longer than the queue
-  refills, creating a perpetual overflow feedback loop that eventually stops
-  all event delivery.  Filtering the high-frequency filenames keeps the queue
-  comfortably below the overflow threshold.
+  IN_Q_OVERFLOW.  Note: the exclusion runs in Python after watchdog has already
+  read the event from the kernel queue, so the kernel queue still fills even
+  with exclusions configured.  Filtering is cheap and may prevent some
+  overflow scenarios, but is not a complete fix on its own.
+
+  Overflow recovery (v0.35.0):
+  When the kernel inotify queue overflows, events are silently dropped and the
+  index falls out of sync.  ``_on_overflow()`` handles the recovery path:
+  it schedules a coalesced ``surface()`` rescan after a configurable backoff
+  (default 10 s) so missed events are caught up once the flood quiets.
+  Multiple overflow signals during the backoff window are debounced into one
+  rescan.  ``_schedule_rescan()``'s ``_rescan_pending`` flag prevents stacking
+  rescans if the timer fires again before the writer thread drains the queue.
+
+  Overflow signals arrive via watchdog's ``on_error`` callback (called on
+  emitter errors including IN_Q_OVERFLOW on some watchdog versions) and can
+  also be triggered directly by callers (e.g. the health-monitor probe).
+  Overflow counts and rescan completions are logged to stderr so daemon-level
+  log scrapers can observe them.
 """
 from __future__ import annotations
 
@@ -70,6 +82,12 @@ from scry.service.surface import handle_file_deletion, handle_subtree_deletion, 
 # new events re-triggered the overflow on completion, and the cycle repeated.
 # See v0.33.0 release notes.)
 OVERFLOW_QUEUE_THRESHOLD: int = 256
+
+# Default backoff (seconds) between detecting an inotify kernel-queue overflow
+# and scheduling the recovery rescan.  Multiple overflow signals within this
+# window are debounced into one rescan.  Configurable via ScryWatcher
+# constructor for tests (use a short value like 0.5 to keep tests fast).
+_OVERFLOW_BACKOFF_S: float = 10.0
 
 
 class LockFile:
@@ -239,6 +257,15 @@ class _Handler(FileSystemEventHandler):
         if hasattr(event, "dest_path") and event.dest_path and not self._excluded(event.dest_path):
             self.watcher.debounce_modify(event.dest_path)
 
+    def on_error(self, event) -> None:  # type: ignore[override]
+        """Called by watchdog on emitter errors (including inotify overflow).
+
+        Triggers the overflow-recovery path: a coalesced rescan is scheduled
+        after a backoff period to catch up on events the kernel dropped.
+        Multiple calls are debounced — only one rescan is queued.
+        """
+        self.watcher._on_overflow()
+
 
 class ScryWatcher:
     def __init__(
@@ -247,6 +274,7 @@ class ScryWatcher:
         db_path: Optional[Path] = None,
         debounce_ms: int = DEBOUNCE_MS,
         exclude_filenames: Optional[frozenset] = None,
+        overflow_backoff_s: float = _OVERFLOW_BACKOFF_S,
     ) -> None:
         self.project_root = project_root or get_project_root()
         self.db_path = db_path or get_db_path()
@@ -283,6 +311,15 @@ class ScryWatcher:
         self._rescan_lock = threading.Lock()
         # Path to the index-activity heartbeat file (set in start()).
         self._index_hb_path: Optional[Path] = None
+        # Overflow recovery (v0.35.0).
+        # _overflow_count: cumulative total of overflow signals received.
+        # _overflow_backoff_s: seconds to wait after last overflow before rescanning.
+        # _overflow_timer: pending backoff timer (None when no overflow in flight).
+        # _overflow_timer_lock: guards _overflow_timer.
+        self._overflow_backoff_s: float = overflow_backoff_s
+        self._overflow_count: int = 0
+        self._overflow_timer: Optional[threading.Timer] = None
+        self._overflow_timer_lock = threading.Lock()
 
     def start(self, run_cold_scan: bool = True) -> None:
         self.is_primary = self.lock.claim()
@@ -405,6 +442,12 @@ class ScryWatcher:
         if self._stopped:
             return
         self._stopped = True
+        # Cancel any pending overflow-recovery timer before stopping the
+        # observer so the timer callback cannot fire on a stopped watcher.
+        with self._overflow_timer_lock:
+            if self._overflow_timer is not None:
+                self._overflow_timer.cancel()
+                self._overflow_timer = None
         # Unschedule all symlink watches BEFORE stopping the main observer so
         # that unschedule() can still reach the observer's internal watch map.
         for _key, (_target, watch) in list(self._symlink_watches.items()):
@@ -466,6 +509,47 @@ class ScryWatcher:
             print(f"[scry watcher] scheduling full rescan: {reason}", file=sys.stderr)
         self._write_queue.put(("rescan", ""))
 
+    def _on_overflow(self) -> None:
+        """Handle kernel inotify queue overflow.
+
+        Called when inotify signals that events were dropped (IN_Q_OVERFLOW),
+        or when a caller wants to trigger recovery (e.g. the health-monitor
+        detecting a stale index).  Schedules a coalesced ``surface()`` rescan
+        after ``_overflow_backoff_s`` seconds so missed events are caught up
+        once the flood quiets.
+
+        Design properties:
+        - Debounced: multiple overflow signals within the backoff window reset
+          the timer, so only one rescan fires per flood.
+        - Non-stacking: ``_schedule_rescan()``'s ``_rescan_pending`` flag
+          prevents queuing a second rescan if the writer thread has not yet
+          drained the first.
+        - Non-blocking: returns immediately; the timer and rescan run on
+          background threads.
+        - Guard: does nothing when not primary (writer thread not running).
+        """
+        if not self.is_primary:
+            return
+        self._overflow_count += 1
+        print(
+            f"[scry watcher] inotify overflow #{self._overflow_count} detected — "
+            f"scheduling rescan after {self._overflow_backoff_s:.0f}s backoff",
+            file=sys.stderr,
+        )
+        # Debounce: cancel any existing timer and start a fresh one so the
+        # rescan only runs after the flood has gone quiet for backoff_s.
+        with self._overflow_timer_lock:
+            if self._overflow_timer is not None:
+                self._overflow_timer.cancel()
+            t = threading.Timer(
+                self._overflow_backoff_s,
+                self._schedule_rescan,
+                args=("inotify overflow recovery",),
+            )
+            t.daemon = True
+            t.start()
+            self._overflow_timer = t
+
     def _write_index_heartbeat(self) -> None:
         """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
 
@@ -522,9 +606,14 @@ class ScryWatcher:
                         self._write_index_heartbeat()
                     elif kind == "rescan":
                         from scry.service.surface import surface
+                        _n_overflow = self._overflow_count
                         surface(conn, project_root=self.project_root, force=False)
                         with self._rescan_lock:
                             self._rescan_pending = False
+                        _msg = "rescan complete"
+                        if _n_overflow > 0:
+                            _msg += f" (after {_n_overflow} overflow event(s))"
+                        print(f"[scry watcher] {_msg}", file=sys.stderr)
                         self._write_index_heartbeat()
                     # Drain any stale modify/delete events that were enqueued
                     # before the rescan ran — they are now covered by the rescan.
