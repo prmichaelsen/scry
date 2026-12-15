@@ -1,3 +1,3 @@
 """scry — marker-indexed SQL cache MCP server."""
 
-__version__ = "0.41.0"
+__version__ = "0.44.0"

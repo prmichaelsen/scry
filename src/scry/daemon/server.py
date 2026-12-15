@@ -148,6 +148,28 @@ class DaemonServer:
         """Acquire lock, migrate, bind socket early, catch-up scan, serve."""
         self._acquire_lock()
 
+        # Pre-startup: delete stale WAL-index SHM if it exists.
+        #
+        # Why: a previous daemon killed with SIGKILL (bypassing stop()) may
+        # have left a stale on-disk SHM with mxFrame > 0 while the WAL
+        # file is empty or absent.  When the new daemon opens the DB,
+        # SQLite reads the stale SHM and returns "disk I/O error" for any
+        # reader that tries to replay the non-existent WAL frames.
+        #
+        # Deleting the SHM here, before migrations open the DB, guarantees
+        # SQLite creates a fresh SHM on open.  Any valid WAL content is
+        # recovered from the WAL file itself; if the WAL is also empty
+        # (the normal case after a clean checkpoint + shutdown), the DB
+        # opens cleanly.
+        #
+        # stop() already does this on graceful exit.  This call covers the
+        # SIGKILL / crash / os._exit-before-stop path.
+        shm_path = Path(str(self._db_path) + "-shm")
+        try:
+            shm_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
         # Migrations first so DB file exists before catch-up scan.
         run_migrations(db_path=self._db_path)
 
