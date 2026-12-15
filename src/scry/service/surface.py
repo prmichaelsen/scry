@@ -601,7 +601,16 @@ def upsert_file(
     if row is not None and row["content_hash"] == h and row["doc_id"] == first_doc_id:
         return False
 
-    now = _now()
+    # Store the filesystem mtime as a float string so surface()'s mtime-skip
+    # optimization can recognize this row on the next scan.  Previously used
+    # _now() (a date-string), which float() cannot parse, so mtime_cache would
+    # miss the row and re-index the file on every overflow rescan even when the
+    # content was unchanged.  abs_path may not be available here, so fall back
+    # to _now() if stat fails (e.g., file deleted between read and upsert).
+    try:
+        now: str = str(abs_path.stat().st_mtime)
+    except OSError:
+        now = _now()
     if row is None:
         conn.execute(
             """
@@ -1042,15 +1051,12 @@ def surface(
                 len(parsed.docs) + len(parsed.anchors) + len(parsed.binds)
             )
 
-            # Persist float mtime so the NEXT surface() can skip this file when
-            # unchanged.  For files already in scry__file (body-indexed), update
-            # last_modified.  For files NOT in scry__file (excluded from body
-            # indexing — inbox, followup, timestamps, etc.), insert a mtime-only
-            # stub row so they are skipped on subsequent scans when their mtime
-            # is unchanged.  Without this, excluded files have no mtime row, so
-            # mtime_cache.get(rel) returns None, causing them to be re-parsed on
-            # every overflow rescan even when their content is unchanged —
-            # adding ~5 min of unnecessary work on projects with 20K+ files.
+            # Persist float mtime for body-excluded files (inbox, followup,
+            # timestamps, etc.) that upsert_file() skipped.  These files have
+            # no scry__file row yet; insert a mtime-only stub so the NEXT
+            # surface() can skip them when mtime is unchanged.  For
+            # body-indexed files, upsert_file() already stored float mtime;
+            # this ON CONFLICT DO UPDATE is a harmless redundant write.
             # Store as str(mtime) — the last_modified column has TEXT affinity;
             # passing a raw Python float lets SQLite convert it to text with
             # reduced precision, breaking the equality check on the next run.

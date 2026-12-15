@@ -6,6 +6,28 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-15
+
+### Fixed
+
+- **Overflow rescan stall: watcher no longer contaminates mtime cache with
+  date-string timestamps.** `upsert_file()` previously used `_now()` (a
+  date-string like `"2026-12-15 04:23:11"`) for `scry__file.last_modified`.
+  The mtime-skip optimizer in `surface()` loads `last_modified` via
+  `float(r["last_modified"])`, which raises `ValueError` on date strings —
+  silently skipping them and leaving those files out of the mtime cache.
+  On the next overflow rescan, every watcher-processed file was therefore
+  re-indexed even when its content was unchanged. On projects with 150+
+  active tracks the watcher processes hundreds of new files per minute,
+  recontaminating the mtime cache fast enough that every overflow rescan
+  took 10+ minutes regardless of the v0.37.0 mtime-stub optimization.
+  `upsert_file()` now stores `str(abs_path.stat().st_mtime)` (a float
+  string parseable by `float()`) for `last_modified`. Both surface() and
+  the watcher now write float mtimes consistently, so the mtime cache is
+  populated correctly and overflow rescans skip unchanged files in both
+  code paths. After an overflow rescan, subsequent rescans complete in
+  seconds rather than minutes.
+
 ## [0.37.0] - 2026-12-15
 
 ### Fixed

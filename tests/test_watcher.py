@@ -605,3 +605,59 @@ class TestMtimeStubCaching:
         ).fetchone()
         assert stub is not None, "Mtime stub must persist across surface() calls"
         conn.close()
+
+    def test_watcher_writes_float_mtime_not_date_string(self, tmp_path: Path) -> None:
+        """Watcher reindex_file() must store float mtime in scry__file.last_modified.
+
+        v0.38.0 regression guard: previously upsert_file() used _now() (a
+        date-string like '2026-12-15 04:23:11') which float() cannot parse,
+        causing surface()'s mtime-skip to miss every watcher-processed file
+        and re-index it on every overflow rescan.
+        """
+        import os
+        import time
+
+        from scry.service.watcher import ScryWatcher
+
+        project, db_path = _make_watcher_project(tmp_path)
+        marker_file = project / "agent" / "design" / "test-mtime.md"
+        marker_file.parent.mkdir(parents=True, exist_ok=True)
+        marker_file.write_text(
+            "<!-- @scry.entry\nid: design.mtime-float-test~abcd1234\nkind: design\n"
+            "summary: test\nstatus: active\n@scry.entry.end -->\n",
+            encoding="utf-8",
+        )
+
+        w = ScryWatcher(project_root=project, db_path=db_path, debounce_ms=5)
+        try:
+            w.start(run_cold_scan=False)
+            w._enqueue_modify(str(marker_file))
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        rel = str(marker_file.relative_to(project))
+        row = conn.execute(
+            "SELECT last_modified FROM scry__file WHERE path = ?", (rel,)
+        ).fetchone()
+        conn.close()
+
+        assert row is not None, "Watcher must create scry__file row"
+        # Must be parseable as a float and be a plausible Unix timestamp (> 1e9).
+        # Fails if upsert_file() uses _now() (date-string), which float() cannot parse.
+        lm = row["last_modified"]
+        try:
+            ts = float(lm)
+        except (TypeError, ValueError):
+            assert False, (
+                f"scry__file.last_modified must be a float mtime string, got {lm!r}. "
+                "upsert_file() may be using _now() instead of abs_path.stat().st_mtime."
+            )
+        assert ts > 1e9, f"Float mtime must be a plausible Unix timestamp, got {ts}"
+        # Also verify it matches the actual file mtime.
+        actual = str(marker_file.stat().st_mtime)
+        assert lm == actual, (
+            f"last_modified {lm!r} must match os.stat().st_mtime {actual!r}"
+        )
