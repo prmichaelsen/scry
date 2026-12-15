@@ -69,6 +69,7 @@ produced the WAL=0-bytes/SHM-mxFrame=225 split-brain observed on
 """
 from __future__ import annotations
 
+import faulthandler
 import fcntl
 import json
 import os
@@ -284,6 +285,11 @@ class DaemonServer:
         # Register signal handlers before starting the serve thread.
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
+        # SIGUSR1 → dump all thread stacks to stderr.  No ptrace needed
+        # (unlike py-spy --pid which is blocked by ptrace restrictions).
+        # Usage: kill -USR1 <daemon-pid>  — output appears in daemon log.
+        # Added in v0.51.4 to diagnose steady-state CPU spikes.
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
 
         # Start the accept loop in a background thread while the scan runs.
         self._serve_thread = threading.Thread(
