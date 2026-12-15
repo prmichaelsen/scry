@@ -1144,12 +1144,23 @@ def surface(
 
         # Body scope cleanup: on a full surface walk, prune scry__file rows
         # that are now out of scope (body_mode changed or scope narrowed).
-        # - body_mode = "off": delete ALL scry__file rows.
+        # - body_mode = "off": delete ALL scry__file body rows.
         # - body_mode = "scoped": delete rows whose paths no longer match scope.
         # Skipped for path-scoped runs (only full walk guarantees completeness).
+        #
+        # NOTE: mtime-only stub rows (body='', doc_id=NULL) are preserved in
+        # both "off" and "scoped" modes.  Stubs carry no body content — they
+        # exist solely so the mtime cache can skip unchanged files on the next
+        # rescan, preventing 5-min overflow rescan stalls on large projects.
+        # Deleting them forces re-parse of all excluded files every rescan.
         body_scope_pruned = 0
         if path is None and body_cfg.mode != "on":
-            all_body_paths = _wconn.execute("SELECT path FROM scry__file").fetchall()
+            all_body_paths = _wconn.execute(
+                # Only consider rows with actual body content.  Mtime-only
+                # stubs (body='' AND doc_id IS NULL) are never out-of-scope
+                # for body pruning — they carry no body — so skip them.
+                "SELECT path FROM scry__file WHERE body != '' OR doc_id IS NOT NULL"
+            ).fetchall()
             for r in all_body_paths:
                 p = r["path"]
                 if body_cfg.mode == "off":

@@ -158,7 +158,7 @@ def test_marker_mode_off_always_includes_scry_grep() -> None:
 
 
 # ---------------------------------------------------------------------------
-# body_mode=off: surface does not write scry__file rows
+# body_mode=off: surface does not write body-content scry__file rows
 # ---------------------------------------------------------------------------
 
 def test_body_mode_off_suppresses_body_indexing(tmp_path: Path) -> None:
@@ -167,23 +167,31 @@ def test_body_mode_off_suppresses_body_indexing(tmp_path: Path) -> None:
     conn = _fresh_conn(tmp_path)
     body_cfg = BodyConfig(mode="off")
     surface(conn, project_root=root, _body_config=body_cfg)
-    count = conn.execute("SELECT COUNT(*) FROM scry__file").fetchone()[0]
-    assert count == 0, f"Expected 0 scry__file rows in off mode, got {count}"
+    # Mtime-only stubs (body='', doc_id=NULL) are allowed — they let future
+    # rescans skip unchanged files without re-parsing. The semantic of "off"
+    # is "no body content stored", not "no rows at all".
+    count = conn.execute(
+        "SELECT COUNT(*) FROM scry__file WHERE body != '' OR doc_id IS NOT NULL"
+    ).fetchone()[0]
+    assert count == 0, f"Expected 0 body-content scry__file rows in off mode, got {count}"
 
 
 def test_body_mode_off_cleanup_deletes_existing_rows(tmp_path: Path) -> None:
-    """Existing scry__file rows are deleted when body_mode switches to off."""
+    """Body-content scry__file rows are deleted when body_mode switches to off."""
     root = _make_project(tmp_path)
     _write(root / "agent" / "design" / "doc.md", PLAIN_TEXT)
     conn = _fresh_conn(tmp_path)
-    # First surface with body_mode=on (default) — row is created.
+    # First surface with body_mode=on (default) — row with body content is created.
     surface(conn, project_root=root, _body_config=BodyConfig(mode="on"), force=True)
     count_before = conn.execute("SELECT COUNT(*) FROM scry__file").fetchone()[0]
     assert count_before >= 1, "Expected at least one scry__file row after on-mode surface"
-    # Second full surface with body_mode=off — rows should be pruned.
+    # Second full surface with body_mode=off — body-content rows should be pruned.
+    # Mtime stubs (body='') may remain to accelerate future rescans.
     surface(conn, project_root=root, _body_config=BodyConfig(mode="off"))
-    count_after = conn.execute("SELECT COUNT(*) FROM scry__file").fetchone()[0]
-    assert count_after == 0, f"Expected 0 scry__file rows after off-mode surface, got {count_after}"
+    count_after = conn.execute(
+        "SELECT COUNT(*) FROM scry__file WHERE body != '' OR doc_id IS NOT NULL"
+    ).fetchone()[0]
+    assert count_after == 0, f"Expected 0 body-content scry__file rows after off-mode surface, got {count_after}"
 
 
 # ---------------------------------------------------------------------------
@@ -203,14 +211,19 @@ def test_body_mode_scoped_indexes_only_included_paths(tmp_path: Path) -> None:
         scope=ScopeGlobs(include=["agent/design/**"], exclude=[]),
     )
     surface(conn, project_root=root, force=True, _body_config=body_cfg)
-    rows = {r["path"] for r in conn.execute("SELECT path FROM scry__file").fetchall()}
-    # agent/design/doc.md should be indexed
+    # Only body-content rows reveal what's actually indexed.
+    # Mtime-only stubs (body='', doc_id=NULL) are allowed for excluded files
+    # and should not influence assertions about scope.
+    rows = {r["path"] for r in conn.execute(
+        "SELECT path FROM scry__file WHERE body != '' OR doc_id IS NOT NULL"
+    ).fetchall()}
+    # agent/design/doc.md should be body-indexed
     assert any("agent/design/doc.md" in p or p.endswith("doc.md") for p in rows), (
-        f"Expected agent/design/doc.md in scry__file, got: {rows}"
+        f"Expected agent/design/doc.md in body-content scry__file rows, got: {rows}"
     )
-    # other/readme.md should NOT be indexed
+    # other/readme.md should NOT have body content (it's out of scope)
     assert not any("other" in p for p in rows), (
-        f"other/readme.md should not be in scry__file, got: {rows}"
+        f"other/readme.md should not be in body-content scry__file rows, got: {rows}"
     )
 
 
