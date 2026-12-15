@@ -241,6 +241,28 @@ class DaemonServer:
                     pass
             self._write_conn = None
 
+        # Delete the WAL-index SHM file after closing all connections.
+        #
+        # Why: os._exit(0) is called after stop() to bypass Python's
+        # interpreter-teardown sequence (see module docstring).  os._exit()
+        # calls _exit() directly; the kernel cleans up mmaps, but dirty
+        # pages in the MAP_SHARED SHM mmap may be flushed asynchronously.
+        # The next daemon start can read stale on-disk SHM with mxFrame > 0
+        # while the WAL file is empty (0 bytes) — SQLite returns
+        # "disk I/O error" for any reader that tries to replay the
+        # non-existent WAL frames.
+        #
+        # Deleting the SHM after close() guarantees the next daemon creates
+        # a fresh SHM with correct mxFrame=0.  SQLite always recreates the
+        # SHM when the WAL-mode DB is opened.  The WAL file (if still
+        # present) is re-read on open; since we checkpointed above, it is
+        # either empty or clean.
+        shm_path = Path(str(self._db_path) + "-shm")
+        try:
+            shm_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
         if self._server_sock is not None:
             try:
                 self._server_sock.close()
