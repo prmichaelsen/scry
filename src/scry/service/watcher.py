@@ -26,6 +26,23 @@ Serial-writer architecture (v0.30.0):
   (200–1 500 files at ~10 ms each = 2–15 s stall that exceeded the 120 s
   canary window).
 
+  Connection recovery on write errors (v0.41.0):
+  When ``reindex_file`` raises (e.g. ``OperationalError: database is
+  locked``), the ``except`` block now calls ``conn.rollback()`` before
+  logging.  Without this, the Python sqlite3 connection is left with an
+  uncommitted implicit transaction; subsequent writes on the same connection
+  silently succeed as DML but never commit, so the index stops updating
+  until the daemon is restarted.  If ``rollback()`` itself fails the
+  connection is closed and reopened.
+
+  Conditional index heartbeat (v0.41.0):
+  ``_write_index_heartbeat()`` is now only called for modify events when
+  ``reindex_file`` returned at least one doc marker.  The unconditional call
+  created a feedback loop: the heartbeat file itself triggers a modify event
+  → ``reindex_file`` finds no markers → heartbeat written again → new event
+  → repeat.  Under sustained write load this saturated the write queue with
+  no-op events and crowded out real indexing work.
+
   Filename exclusion (v0.34.0):
   High-frequency operational files that never carry @scry.entry markers (e.g.
   dispatch-skip-count.txt, gate-log.jsonl) are excluded from the write queue
@@ -74,6 +91,7 @@ from __future__ import annotations
 import itertools
 import os
 import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -687,8 +705,16 @@ class ScryWatcher:
                         # and modify events cover incremental writes in between.
                         path = Path(path_str)
                         if path.exists() and path.is_file():
-                            reindex_file(conn, path, self.project_root)
-                            self._write_index_heartbeat()
+                            result = reindex_file(conn, path, self.project_root)
+                            # Only write the index heartbeat when markers were
+                            # found.  Writing it unconditionally creates a
+                            # feedback loop: the heartbeat file itself triggers
+                            # a modify event, which reindexes the heartbeat
+                            # (no markers), which re-writes the heartbeat, ad
+                            # infinitum — saturating the write queue with
+                            # no-op events.
+                            if result.docs:
+                                self._write_index_heartbeat()
                     elif kind == "delete":
                         try:
                             rel = str(Path(path_str).relative_to(self.project_root))
@@ -712,6 +738,26 @@ class ScryWatcher:
                         print(f"[scry watcher] {_msg}", file=sys.stderr)
                         self._write_index_heartbeat()
                 except Exception as exc:
+                    # Reset the connection after any error so the writer loop
+                    # can continue processing subsequent events.
+                    #
+                    # Without this, a "database is locked" OperationalError
+                    # leaves the connection in a failed Python sqlite3
+                    # transaction state.  Subsequent writes on the same
+                    # connection silently do nothing — the implicit BEGIN has
+                    # already been issued but the connection is in an error
+                    # state that makes all DML no-ops until the connection is
+                    # closed or rolled back.
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        # Rollback itself failed — connection is unrecoverable.
+                        # Reopen it so subsequent events can still be indexed.
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = get_db(self.db_path)
                     print(
                         f"[scry watcher] error processing {kind}:{path_str!r}: {exc}",
                         file=sys.stderr,
