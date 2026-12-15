@@ -275,6 +275,34 @@ class DaemonServer:
         # Run migrations on the write connection (avoids a second connection).
         run_migrations(conn=self._write_conn)
 
+        # Checkpoint the WAL before the catch-up scan starts.
+        #
+        # Any committed scan progress from the PREVIOUS daemon session lives
+        # in the WAL file.  A RESTART checkpoint writes those frames into the
+        # main DB file so the catch-up scan's connection sees the full
+        # mtime_cache when it reads scry__file — preventing an unnecessary
+        # cold scan on restart.
+        #
+        # RESTART (vs PASSIVE): we're at startup before any reader is active,
+        # so no WAL frames should be blocked.  RESTART also resets the WAL
+        # write position to frame 0, keeping the WAL file small for the new
+        # session.
+        #
+        # The checkpoint is best-effort: if it fails (e.g. the WAL file is
+        # absent or the DB is in an unexpected state) we log and continue —
+        # the catch-up scan will just re-index more files than necessary, not
+        # corrupt anything.
+        try:
+            rc, log_pages, ckpt_pages = self._write_conn.execute(
+                "PRAGMA wal_checkpoint(RESTART)"
+            ).fetchone()
+            print(
+                f"[scry daemon] startup WAL checkpoint: "
+                f"rc={rc} log={log_pages} checkpointed={ckpt_pages}"
+            )
+        except Exception as exc:
+            print(f"[scry daemon] startup WAL checkpoint failed (non-fatal): {exc}")
+
         # Bind the socket before the catch-up scan so clients can connect
         # immediately (e.g. connect_or_spawn's ping waits only 10 s).
         # During the scan, write methods (surface, sink) return a scanning

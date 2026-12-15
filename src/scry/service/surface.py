@@ -40,6 +40,7 @@ from scry.config import (
     get_project_root,
     get_scan_exclude_dirs,
     get_watch_exclude_dirs,
+    get_watch_exclude_filenames,
 )
 from scry.domain.markers import (
     AnchorMarker,
@@ -1090,6 +1091,17 @@ def surface(
         # scan_exclude_dirs is not explicitly configured (backward compat).
         _walk_exclude_dirs = get_scan_exclude_dirs(root)
 
+        # Load watch-excluded filenames and also skip them during the scan
+        # walk.  These are high-churn operational files (e.g.
+        # dispatch-skip-count.txt, status.yaml) that the inotify watcher
+        # already ignores.  Walking them during every periodic rescan causes
+        # sustained CPU load proportional to the write volume in
+        # agent/runtime/tracks without producing any indexable content —
+        # they never carry @scry.entry markers.
+        _scan_exclude_filenames: frozenset[str] = (
+            get_watch_exclude_filenames(root) if root else frozenset()
+        )
+
         if path is None:
             # Full walk: warnings are derived state — wipe and rebuild from scratch.
             _wconn.execute("DELETE FROM scry__warning")
@@ -1147,6 +1159,13 @@ def surface(
 
         _batch_counter = 0  # files processed since last batch commit
         for fp in files_iter:
+            # Skip high-churn operational files that the inotify watcher also
+            # ignores (watch.exclude_filenames in config.toml).  These files
+            # never carry @scry.entry markers and do not benefit from mtime
+            # stubs because the watcher never fires events for them either.
+            if _scan_exclude_filenames and fp.name in _scan_exclude_filenames:
+                continue
+
             rel = str(fp.relative_to(root))
             visited_paths.add(rel)
             counts["files_scanned"] += 1
