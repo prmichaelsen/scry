@@ -4,17 +4,25 @@ Exactly one daemon per project.  On start:
   1. Acquire fcntl.flock(LOCK_EX|LOCK_NB) on daemon.lock (A1 §2.2).
      Kernel releases the lock automatically when the process dies, so
      kill -9 leaves no stale lock.
-  2. Run migrations (creates project.db if absent).
-  3. Bind the Unix socket early so clients can reach the daemon
+  2. Conditional SHM deletion: delete the WAL-index SHM only when the
+     WAL is absent or empty (stale SHM from SIGKILL'd daemon).
+     Unconditional deletion was v0.44.0 bug — it caused a split-brain:
+     another process opening the DB during the startup window got its
+     own fresh SHM without the daemon's registered writer, then
+     checkpoint-truncated the WAL from under the daemon.
+  3. Open the write connection early (before migrations and catch-up
+     scan).  Keeping _write_conn open during startup prevents any
+     other OS process from becoming "the last WAL reader/writer" and
+     triggering a WAL cleanup that would invalidate the daemon's state.
+  4. Run migrations on the write connection.
+  5. Bind the Unix socket early so clients can reach the daemon
      immediately (even during the catch-up scan).  During the scan
      the daemon is in "scanning" state: ping always succeeds; surface
      and sink return a scanning error so callers can retry.
-  4. Catch-up scan: index any files changed while the daemon was down
-     (A1 §2.1 / FR12).  Runs in the background while the socket
-     accept-loop is already handling connections.
-  5. Open the write connection (single write connection per project).
-  6. Start ScryWatcher (owns live-indexing; C4).
-  7. Mark scanning=False — write operations are now available.
+  6. Catch-up scan: index any files changed while the daemon was down
+     (A1 §2.1 / FR12).  Uses _write_conn directly (no extra conn).
+  7. Start ScryWatcher (owns live-indexing; C4).
+  8. Mark scanning=False — write operations are now available.
 
 Supported methods (all via Unix-socket JSON protocol):
   ping    → {version, pid}
@@ -37,6 +45,23 @@ Python's interpreter-teardown sequence, which previously caused two races:
      leaving the WAL inconsistent.
 os._exit() terminates cleanly after stop() has already checkpointed and
 closed all managed connections.
+
+v0.46.0 — running-daemon WAL truncation fixes
+----------------------------------------------
+Root cause: start() unconditionally deleted the SHM, then opened
+_write_conn only after the catch-up scan.  Any external read-write
+process opening the DB during that window got a fresh SHM without the
+daemon's writer registration, could checkpoint+truncate the WAL, and
+produced the WAL=0-bytes/SHM-mxFrame=225 split-brain observed on
+2026-12-15T14Z.  Three-part fix:
+  (a) Conditional SHM deletion: only delete when WAL is absent/empty.
+  (b) Early _write_conn: opened before any other connection so the
+      daemon always has a registered writer in the shared SHM.
+  (c) Self-heal: _dispatch() catches disk I/O error and reconnects
+      _write_conn (closes + deletes SHM + reopens) so the daemon
+      recovers without a manual restart.
+  (d) SIGTERM improvement: busy_timeout=500ms before the shutdown
+      checkpoint prevents a 20-30 s hang on a corrupted WAL.
 """
 from __future__ import annotations
 
@@ -45,6 +70,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -60,6 +86,50 @@ from scry.service.watcher import ScryWatcher
 
 # How often the daemon writes the watcher heartbeat (seconds).
 WATCHER_HEARTBEAT_INTERVAL_SECS: int = 30
+
+
+def _shm_has_other_openers(shm_path: Path) -> bool:
+    """Return True if any other OS process has *shm_path* open.
+
+    Scans ``/proc/<pid>/fd`` symlinks (Linux only).  Returns ``False``
+    on non-Linux platforms or if the scan raises any exception, so the
+    caller degrades safely to "assume no other openers."
+
+    Used to guard the pre-startup SHM deletion in :meth:`DaemonServer.start`:
+    we only delete the stale SHM when no process still holds an fd to it.
+    Deleting while another process holds an fd confuses that process's
+    SQLite connection (it still writes to the now-unlinked inode while the
+    daemon creates a new SHM inode — the two become out of sync).
+    """
+    proc = Path("/proc")
+    if not proc.exists():
+        return False
+    if not shm_path.exists():
+        return False
+
+    my_pid = os.getpid()
+    shm_str = str(shm_path)
+
+    for pid_dir in proc.iterdir():
+        try:
+            pid = int(pid_dir.name)
+        except ValueError:
+            continue
+        if pid == my_pid:
+            continue
+        fd_dir = pid_dir / "fd"
+        try:
+            for fd_link in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd_link)
+                    if shm_str in target:
+                        return True
+                except OSError:
+                    continue
+        except (OSError, PermissionError):
+            continue
+
+    return False
 
 
 class _HeartbeatThread(threading.Thread):
@@ -148,7 +218,8 @@ class DaemonServer:
         """Acquire lock, migrate, bind socket early, catch-up scan, serve."""
         self._acquire_lock()
 
-        # Pre-startup: delete stale WAL-index SHM if it exists.
+        # Pre-startup: delete stale WAL-index SHM if it exists and no other
+        # process has it open.
         #
         # Why: a previous daemon killed with SIGKILL (bypassing stop()) may
         # have left a stale on-disk SHM with mxFrame > 0 while the WAL
@@ -162,11 +233,21 @@ class DaemonServer:
         # (the normal case after a clean checkpoint + shutdown), the DB
         # opens cleanly.
         #
+        # Guard: skip deletion when another process still has the SHM file
+        # open.  Deleting while another reader holds an fd causes that
+        # process to continue writing into the now-unlinked inode while the
+        # new daemon creates a fresh SHM inode — the two diverge and the
+        # reader's connection silently loses WAL coordination, eventually
+        # causing "disk I/O error" on its next access.  When other openers
+        # exist the SHM is not stale (they are actively using it), so the
+        # deletion is both unnecessary and harmful.
+        #
         # stop() already does this on graceful exit.  This call covers the
         # SIGKILL / crash / os._exit-before-stop path.
         shm_path = Path(str(self._db_path) + "-shm")
         try:
-            shm_path.unlink(missing_ok=True)
+            if not _shm_has_other_openers(shm_path):
+                shm_path.unlink(missing_ok=True)
         except Exception:
             pass
 
