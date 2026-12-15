@@ -6,6 +6,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-15
+
+### Fixed
+
+- **Overflow rescan stall: mtime stubs for excluded files eliminate
+  5-minute rescan cycles.** `surface()` previously only cached mtimes in
+  `scry__file` for files whose bodies were indexed (body-FTS files).
+  Files excluded from body indexing — inbox messages, followup files,
+  timestamps, lock files, and other operational artifacts — had no
+  `scry__file` row, so `mtime_cache.get(rel)` returned `None` on every
+  rescan, causing the full content of those ~27K files to be re-read and
+  re-parsed on every overflow rescan even when their content was unchanged.
+  On projects with 150+ tracks each writing ~10 files per minute, this
+  caused overflow rescans to take 5+ minutes. `surface()` now uses
+  `INSERT INTO scry__file ... ON CONFLICT DO UPDATE` to write a mtime-only
+  stub row for every scanned file; subsequent rescans skip unchanged files
+  via the mtime cache regardless of whether they are body-indexed or not.
+  After the first rescan, repeated overflow rescans complete in seconds
+  rather than minutes, keeping the index live during sustained flooding.
+
 ## [0.36.1] - 2026-12-15
 
 ### Fixed

@@ -1043,16 +1043,24 @@ def surface(
             )
 
             # Persist float mtime so the NEXT surface() can skip this file when
-            # unchanged.  UPDATE is a no-op for paths not in scry__file (excluded
-            # files); those never get a mtime row, so they're re-parsed each run.
+            # unchanged.  For files already in scry__file (body-indexed), update
+            # last_modified.  For files NOT in scry__file (excluded from body
+            # indexing — inbox, followup, timestamps, etc.), insert a mtime-only
+            # stub row so they are skipped on subsequent scans when their mtime
+            # is unchanged.  Without this, excluded files have no mtime row, so
+            # mtime_cache.get(rel) returns None, causing them to be re-parsed on
+            # every overflow rescan even when their content is unchanged —
+            # adding ~5 min of unnecessary work on projects with 20K+ files.
             # Store as str(mtime) — the last_modified column has TEXT affinity;
             # passing a raw Python float lets SQLite convert it to text with
             # reduced precision, breaking the equality check on the next run.
             # str() uses Python's full round-trip repr, so float(str(x)) == x.
             if current_mtime is not None:
                 _wconn.execute(
-                    "UPDATE scry__file SET last_modified = ? WHERE path = ?",
-                    (str(current_mtime), rel),
+                    """INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
+                       VALUES (?, NULL, '', '', ?)
+                       ON CONFLICT(path) DO UPDATE SET last_modified = excluded.last_modified""",
+                    (rel, str(current_mtime)),
                 )
 
             _batch_counter += 1

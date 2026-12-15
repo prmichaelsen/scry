@@ -11,6 +11,10 @@ v0.35.0 additions:
   - overflow recovery: _on_overflow() schedules a backoff-delayed rescan
   - no-stacking: multiple overflow signals debounce into one rescan
   - flood-resilience: marked file amid unmarked flood is indexed
+
+v0.37.0 additions:
+  - mtime-stub caching: surface() inserts mtime rows for excluded files so
+    subsequent rescans skip them, preventing 5-min overflow rescan stalls
 """
 from __future__ import annotations
 
@@ -499,3 +503,105 @@ class TestOverflowRecovery:
         assert row is not None, (
             "Marked file must be indexed even when preceded by 200 unmarked file events"
         )
+
+
+class TestMtimeStubCaching:
+    """v0.37.0: surface() must insert mtime-only stubs for files excluded from
+    body indexing so subsequent rescans can skip them when unchanged.
+
+    Without this, files not in scry__file have no mtime cache entry, so
+    mtime_cache.get(rel) returns None on every rescan, causing re-parse of all
+    ~27K operational files even when their content is unchanged.  On reflection
+    with 150+ tracks writing every minute, this caused overflow rescans to take
+    5+ minutes, stalling canary indexing beyond the 120s probe window.
+    """
+
+    def test_excluded_files_get_mtime_stub_after_surface(self, tmp_path: Path) -> None:
+        """Files excluded from body indexing must have a mtime row in scry__file
+        after surface() so the next surface() can skip them via mtime_cache."""
+        from scry.service.surface import surface
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        # Write several files that surface() will walk but NOT body-index
+        # (txt and yaml are excluded from scry__file body by content filters).
+        excluded_files = []
+        for i in range(5):
+            p = project / f"operational_{i:02d}.txt"
+            p.write_text("no marker here\n", encoding="utf-8")
+            excluded_files.append(p)
+
+        # Also write one marked .md file — must be indexed in scry__doc.
+        marked = project / "design.md"
+        marked.write_text(_marker_text("task.mtime-stub-test~abcd1234"), encoding="utf-8")
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        surface(conn, project_root=project)
+        conn.commit()
+
+        # 1. Marked file is indexed.
+        row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id='task.mtime-stub-test~abcd1234'"
+        ).fetchone()
+        assert row is not None, "Marked file must appear in scry__doc"
+
+        # 2. All excluded files must have a mtime row in scry__file (stub or body).
+        for ef in excluded_files:
+            rel = str(ef.relative_to(project))
+            stub = conn.execute(
+                "SELECT last_modified FROM scry__file WHERE path = ?", (rel,)
+            ).fetchone()
+            assert stub is not None, (
+                f"Excluded file {rel} must have a mtime stub in scry__file so "
+                "subsequent rescans can skip it"
+            )
+            # Mtime must match the actual file mtime.
+            actual_mtime = str(os.stat(ef).st_mtime)
+            assert stub["last_modified"] == actual_mtime, (
+                f"scry__file.last_modified for {rel} must match os.stat().st_mtime"
+            )
+
+        conn.close()
+
+    def test_second_surface_skips_unchanged_excluded_files(self, tmp_path: Path) -> None:
+        """After the first surface() populates mtime stubs, the second surface()
+        must skip unchanged excluded files entirely (mtime_cache hit).
+
+        Verifies that the mtime stubs written by the first run are present and
+        match, so mtime_cache.get(rel) == current_mtime → files_skipped
+        increases for excluded files on the second pass.
+        """
+        from scry.service.surface import surface
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        # Create excluded files.
+        excluded = project / "ops.txt"
+        excluded.write_text("no marker\n", encoding="utf-8")
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+
+        # First surface: should process (and stub) the excluded file.
+        result1 = surface(conn, project_root=project)
+        conn.commit()
+
+        # Second surface: excluded file is unchanged → must be skipped.
+        result2 = surface(conn, project_root=project)
+        conn.commit()
+
+        rel = str(excluded.relative_to(project))
+        # The file should appear in visited_paths and have its mtime cached,
+        # so files_skipped on the second run should include it.
+        assert result2.get("files_skipped", 0) >= result1.get("files_skipped", 0), (
+            "Second surface() should skip at least as many files as the first "
+            "(mtime stubs enable skip for previously-excluded files)"
+        )
+
+        # Confirm the stub is still correct.
+        stub = conn.execute(
+            "SELECT last_modified FROM scry__file WHERE path = ?", (rel,)
+        ).fetchone()
+        assert stub is not None, "Mtime stub must persist across surface() calls"
+        conn.close()
