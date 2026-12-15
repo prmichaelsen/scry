@@ -504,17 +504,22 @@ class TestOverflowRecovery:
             "Marked file must be indexed even when preceded by 200 unmarked file events"
         )
 
-    def test_overflow_modify_events_skipped_when_rescan_pending(
+    def test_overflow_rescan_priority_indexes_canary_before_modify_flood(
         self, tmp_path: Path
     ) -> None:
-        """During overflow, pending modify events are skipped by the writer loop.
+        """Rescan gets priority 0 so it runs before the modify flood, indexing
+        the canary within a bounded time even with 1000 pending modify events.
 
         Root cause of the v0.38.0 canary-timeout bug: modify events enqueued
-        while _rescan_pending=True backed up ahead of the rescan, causing the
-        rescan to execute 2+ minutes late — well past the 120s canary window.
+        ahead of the rescan caused the rescan to execute 2+ minutes late.
 
-        Fix (v0.39.0): writer loop skips modify/delete/subtree_delete when
-        _rescan_pending=True; the upcoming rescan covers them.
+        v0.39.0 fix (skip-modify-when-rescan-pending) introduced a regression:
+        the rescan had to re-index ALL files missed during the skip window
+        (200–1500 files × ~10 ms = 2–15 s stall).
+
+        v0.40.0 fix (priority queue): rescan event at priority 0 jumps ahead
+        of all pending modify events (priority 1).  The rescan runs within
+        seconds; the modify events process normally afterward.
 
         This test validates: with 1000 modify events queued AND overflow
         triggered, a canary written after the overflow is indexed within a

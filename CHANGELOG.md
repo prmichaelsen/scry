@@ -6,6 +6,27 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-15
+
+### Fixed
+
+- **Overflow rescan stall: priority queue ensures rescan runs before pending
+  modify events.** The v0.39.0 "skip-modify-when-rescan-pending" approach
+  fixed the queue-backup problem but introduced a new one: since modify
+  events were skipped during the overflow window, the subsequent rescan had
+  to re-index all files whose events were missed. On projects with 150+
+  active tracks writing ~5 files/sec, the skip window accumulates 200–1500
+  stale files; re-indexing each via `surface()` takes 2–15 seconds total —
+  still exceeding the 120s canary window under sustained load. The fix
+  replaces `queue.Queue` with `queue.PriorityQueue`. Rescan and sentinel
+  events get priority 0; modify/delete/subtree_delete get priority 1. When
+  a rescan is scheduled, it immediately jumps to the front of the queue and
+  runs within seconds of the overflow signal, using the mtime cache to skip
+  files already indexed by the writer loop. Modify events that arrive while
+  the rescan is pending are processed normally afterward — most are fast
+  no-ops (mtime unchanged since the rescan ran). The
+  skip-modify-when-rescan-pending mechanism is removed entirely.
+
 ## [0.39.0] - 2026-12-15
 
 ### Fixed

@@ -13,14 +13,18 @@ Serial-writer architecture (v0.30.0):
   opening its own ``get_db()`` connection.  Under load some writes timed out
   (``OperationalError: database is locked``) and were silently dropped.
 
-  Overflow guard (v0.33.0 revised):
-  The write queue is intentionally unbounded.  The writer thread drains
-  individual events faster than they arrive under normal multi-agent load.
-  Earlier versions triggered a full ``surface()`` rescan when the queue hit
-  256 items; this caused a perpetual-rescan stall: the rescan took ~15 min,
-  queued events accumulated, and the queue immediately overflowed again when
-  the rescan finished.  The overflow-to-rescan shortcut is now removed — the
-  queue drains normally.
+  Priority queue (v0.40.0):
+  The write queue is a ``PriorityQueue``.  Rescan and sentinel events have
+  priority 0; modify/delete/subtree_delete have priority 1.  When an inotify
+  overflow triggers a rescan, the rescan event jumps ahead of any pending
+  modify events and runs within seconds of the overflow signal.  The writer
+  loop then processes the remaining modify events normally (most are fast
+  no-ops: the rescan already updated their mtime in the DB, so
+  ``reindex_file`` writes the updated mtime and returns quickly).  This
+  replaces the v0.39.0 "skip-modify-when-rescan-pending" approach, which
+  caused the rescan to re-index all files missed during the skip window
+  (200–1 500 files at ~10 ms each = 2–15 s stall that exceeded the 120 s
+  canary window).
 
   Filename exclusion (v0.34.0):
   High-frequency operational files that never carry @scry.entry markers (e.g.
@@ -67,6 +71,7 @@ Serial-writer architecture (v0.30.0):
 """
 from __future__ import annotations
 
+import itertools
 import os
 import queue
 import sys
@@ -364,10 +369,15 @@ class ScryWatcher:
         self._symlink_watches: dict[str, tuple[str, Any]] = {}
         # Background cold-scan thread (set by start(); join in tests to await completion)
         self.cold_scan_thread: Optional[threading.Thread] = None
-        # Serial write queue (v0.30.0).
-        # Items are 2-tuples: ("modify"|"delete"|"rescan", path_str).
-        # Sentinel None → writer thread should exit.
-        self._write_queue: queue.Queue = queue.Queue()
+        # Serial write queue (v0.30.0 — priority-based since v0.40.0).
+        # Items are 3-tuples: (priority, seq, (kind, path_str)).
+        # priority 0 = rescan + sentinel (high priority); priority 1 = modify/delete.
+        # seq is a monotonic counter that breaks ties within the same priority (FIFO).
+        # Sentinel: (0, seq, None) → writer thread exits.
+        # Rescan has priority 0 so it jumps ahead of modify events, ensuring the
+        # overflow-recovery rescan runs within seconds even with a large pending queue.
+        self._write_queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._write_seq = itertools.count()
         self._writer_thread: Optional[threading.Thread] = None
         # Guards against scheduling more than one pending rescan at a time.
         self._rescan_pending = False
@@ -499,7 +509,7 @@ class ScryWatcher:
             rel_prefix = str(Path(symlink_path).relative_to(self.project_root)) + "/"
         except ValueError:
             return
-        self._write_queue.put(("subtree_delete", rel_prefix))
+        self._write_queue.put((1, next(self._write_seq), ("subtree_delete", rel_prefix)))
 
     def stop(self) -> None:
         if self._stopped:
@@ -531,7 +541,7 @@ class ScryWatcher:
         self._delete_debouncer.shutdown()
         # Signal the writer thread to exit and wait for it.
         if self._writer_thread is not None:
-            self._write_queue.put(None)  # sentinel
+            self._write_queue.put((0, next(self._write_seq), None))  # sentinel
             self._writer_thread.join(timeout=5)
             self._writer_thread = None
         if self.is_primary:
@@ -556,11 +566,11 @@ class ScryWatcher:
         """Post-debounce: enqueue a modify event."""
         path = Path(abs_path)
         if path.exists() and path.is_file():
-            self._write_queue.put(("modify", abs_path))
+            self._write_queue.put((1, next(self._write_seq), ("modify", abs_path)))
 
     def _enqueue_delete(self, abs_path: str) -> None:
         """Post-debounce: enqueue a delete event."""
-        self._write_queue.put(("delete", abs_path))
+        self._write_queue.put((1, next(self._write_seq), ("delete", abs_path)))
 
     def _schedule_rescan(self, reason: str = "") -> None:
         """Schedule a full surface() rescan via the writer queue (idempotent)."""
@@ -570,7 +580,7 @@ class ScryWatcher:
             self._rescan_pending = True
         if reason:
             print(f"[scry watcher] scheduling full rescan: {reason}", file=sys.stderr)
-        self._write_queue.put(("rescan", ""))
+        self._write_queue.put((0, next(self._write_seq), ("rescan", "")))
 
     def _on_overflow(self) -> None:
         """Handle kernel inotify queue overflow.
@@ -658,7 +668,7 @@ class ScryWatcher:
         try:
             while True:
                 try:
-                    item = self._write_queue.get(timeout=0.5)
+                    _pri, _seq, item = self._write_queue.get(timeout=0.5)
                 except queue.Empty:
                     if self._stopped:
                         break
@@ -670,27 +680,26 @@ class ScryWatcher:
                 kind, path_str = item
                 try:
                     if kind == "modify":
-                        # Skip when a rescan is pending: the rescan will cover
-                        # this event, and processing it now only backs up the
-                        # queue ahead of the rescan (causing canary timeouts).
-                        if not self._rescan_pending:
-                            path = Path(path_str)
-                            if path.exists() and path.is_file():
-                                reindex_file(conn, path, self.project_root)
-                                self._write_index_heartbeat()
-                    elif kind == "delete":
-                        if not self._rescan_pending:
-                            try:
-                                rel = str(Path(path_str).relative_to(self.project_root))
-                                handle_file_deletion(conn, rel)
-                                self._write_index_heartbeat()
-                            except ValueError:
-                                pass
-                    elif kind == "subtree_delete":
-                        if not self._rescan_pending:
-                            # path_str is already a relative prefix (ends with /)
-                            handle_subtree_deletion(conn, path_str)
+                        # Priority queue ensures the rescan (priority 0) runs
+                        # before pending modify events (priority 1).  Process
+                        # modify events normally — the rescan will update files
+                        # written since the last surface() via mtime comparison,
+                        # and modify events cover incremental writes in between.
+                        path = Path(path_str)
+                        if path.exists() and path.is_file():
+                            reindex_file(conn, path, self.project_root)
                             self._write_index_heartbeat()
+                    elif kind == "delete":
+                        try:
+                            rel = str(Path(path_str).relative_to(self.project_root))
+                            handle_file_deletion(conn, rel)
+                            self._write_index_heartbeat()
+                        except ValueError:
+                            pass
+                    elif kind == "subtree_delete":
+                        # path_str is already a relative prefix (ends with /)
+                        handle_subtree_deletion(conn, path_str)
+                        self._write_index_heartbeat()
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count
@@ -702,10 +711,6 @@ class ScryWatcher:
                             _msg += f" (after {_n_overflow} overflow event(s))"
                         print(f"[scry watcher] {_msg}", file=sys.stderr)
                         self._write_index_heartbeat()
-                    # Drain any stale modify/delete events that were enqueued
-                    # before the rescan ran — they are now covered by the rescan.
-                    # We do NOT drain here because the events may refer to files
-                    # changed AFTER the rescan started.  Let them process normally.
                 except Exception as exc:
                     print(
                         f"[scry watcher] error processing {kind}:{path_str!r}: {exc}",
