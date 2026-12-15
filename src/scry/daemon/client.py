@@ -206,6 +206,16 @@ def _spawn_daemon(project_root: Path) -> None:
     log_path = _get_daemon_log_path(project_root)
     # Ensure the runtime dir exists before opening the log file.
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Size cap: rotate (truncate) the log when it exceeds 1 MB so it
+    # never grows unboundedly.  The previous log content is discarded —
+    # the log is diagnostic-only and disk pressure matters more than
+    # long-term retention here.
+    _LOG_MAX_BYTES = 1 * 1024 * 1024  # 1 MB
+    try:
+        if log_path.exists() and log_path.stat().st_size > _LOG_MAX_BYTES:
+            log_path.write_bytes(b"")  # truncate; next open is append
+    except OSError:
+        pass
 
     if not hasattr(os, "fork"):
         # Non-POSIX fallback (Windows).

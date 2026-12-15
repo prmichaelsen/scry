@@ -334,6 +334,18 @@ class DaemonServer:
         if self._serve_thread is not None:
             self._serve_thread.join()
 
+        # Serve thread exited without a signal (SIGTERM/SIGINT would have
+        # called os._exit before we could unblock here).  Log the unexpected
+        # exit so daemon.log captures the event, then shut down cleanly.
+        print(
+            "[scry daemon] serve thread exited (non-signal path) — "
+            "initiating shutdown",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.stop()
+        os._exit(0)
+
     def stop(self) -> None:
         """Clean shutdown: drain handlers, checkpoint WAL, close conns, release lock."""
         if self._stopped:
@@ -637,7 +649,19 @@ class DaemonServer:
                 client_sock, _ = self._server_sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as _accept_exc:
+                if not self._stopped:
+                    # Unexpected socket error — log before exiting.
+                    # When _stopped is True the socket was closed intentionally
+                    # by stop(); that is not an error.
+                    import traceback as _tb
+                    print(
+                        f"[scry daemon] accept loop OSError — serve thread"
+                        f" exiting: {_accept_exc}\n"
+                        + _tb.format_exc(),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 break
             # Handle each client in a thread to avoid blocking the server.
             t = threading.Thread(
