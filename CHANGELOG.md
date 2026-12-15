@@ -6,6 +6,50 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-15
+
+### Added
+
+- **`[watch] exclude_dirs` config option (inotify overflow fix for large
+  projects).** Projects with high-churn operational directories (e.g.
+  `agent/runtime/tracks` on the reflection substrate) exhaust the kernel
+  inotify event queue (default 16 384 events), triggering a continuous
+  overflow→rescan→overflow doom loop at 90–95% CPU. The new
+  `exclude_dirs` list in `config.toml` names directory paths (relative
+  to project root) that the daemon will NOT register inotify watches for.
+  Events from excluded directories never enter the kernel queue, so
+  overflow stops. The cold scan (`surface(force=False)`) still picks up
+  changes in excluded directories on each overflow-triggered or scheduled
+  rescan, so no markers are permanently lost — they are indexed with
+  higher latency. The `_Handler._excluded()` Python-level filter is also
+  updated as belt-and-suspenders for events that arrive via symlink
+  observers. See config.toml `[watch] exclude_dirs` documentation.
+
+## [0.46.0] - 2026-12-15
+
+### Fixed
+
+- **WAL split-brain during daemon startup (disk I/O error on running
+  daemon).** Opening `_write_conn` late in `DaemonServer.start()` left
+  a window between daemon start and `_catch_up_scan()` where an external
+  read-write connection could checkpoint-truncate the WAL, leaving SHM
+  `mxFrame` stale. Fix: open `_write_conn` at the top of `start()`,
+  before `run_migrations()` and `_catch_up_scan()`. Pass the already-open
+  connection to both. Have `_catch_up_scan()` use `_write_conn` directly.
+  SIGTERM hang (busy daemon) now has a 5 s busy-timeout before SIGKILL.
+
+## [0.45.0] - 2026-12-15
+
+### Fixed
+
+- **WAL unlinked by external read-write connection.** Non-daemon processes
+  (e.g. scry MCP tool calls) that opened the DB in read-write mode were
+  deleting the WAL file on close (last-RW-connection semantics). The
+  daemon's fd kept the unlinked inode alive, but new readers saw an empty
+  WAL (new inode) and read a stale database. Fix: all non-daemon
+  connections now use `sqlite3.connect("file:...?mode=ro", uri=True)`.
+  Read-only connections never trigger WAL cleanup on close.
+
 ## [0.44.0] - 2026-12-15
 
 ### Known Issue

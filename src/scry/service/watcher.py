@@ -146,6 +146,7 @@ from scry.config import (
     get_index_heartbeat_path,
     get_lock_path,
     get_project_root,
+    get_watch_exclude_dirs,
     get_watch_exclude_filenames,
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
@@ -284,6 +285,18 @@ class _Handler(FileSystemEventHandler):
         # prevents inotify IN_Q_OVERFLOW floods on busy multi-agent projects.
         if self.watcher._exclude_filenames and rel.name in self.watcher._exclude_filenames:
             return True
+        # Exclude by directory path prefix — directories configured via
+        # [watch] exclude_dirs in config.toml.  Belt-and-suspenders: these
+        # directories are also excluded from inotify registration in
+        # _schedule_watches(), but events from symlink-watched subtrees can
+        # still reach this handler, so we filter here too.
+        if self.watcher._exclude_dirs:
+            rel_str = str(rel)
+            if any(
+                rel_str == d or rel_str.startswith(d + "/")
+                for d in self.watcher._exclude_dirs
+            ):
+                return True
         return False
 
     def on_modified(self, event: FileSystemEvent) -> None:
@@ -360,6 +373,7 @@ class ScryWatcher:
         db_path: Optional[Path] = None,
         debounce_ms: int = DEBOUNCE_MS,
         exclude_filenames: Optional[frozenset] = None,
+        exclude_dirs: Optional[frozenset] = None,
         overflow_backoff_s: float = _OVERFLOW_BACKOFF_S,
     ) -> None:
         self.project_root = project_root or get_project_root()
@@ -373,6 +387,19 @@ class ScryWatcher:
             self._exclude_filenames: frozenset = get_watch_exclude_filenames(self.project_root)
         else:
             self._exclude_filenames = frozenset(exclude_filenames)
+        # Directory paths (relative to project root, no trailing slash) to
+        # completely exclude from inotify watching.  Unlike exclude_filenames,
+        # these directories are never registered with the kernel at all, so no
+        # events for them reach the inotify queue.  This prevents IN_Q_OVERFLOW
+        # on large projects with high-churn operational directories (e.g.
+        # agent/runtime/tracks) that never carry @scry.entry markers.  The cold
+        # scan still picks up changes via mtime comparison on every rescan, so
+        # markers in excluded directories are indexed with higher latency but
+        # never permanently missed.  None → load from config.
+        if exclude_dirs is None:
+            self._exclude_dirs: frozenset = get_watch_exclude_dirs(self.project_root)
+        else:
+            self._exclude_dirs = frozenset(exclude_dirs)
         self.lock = LockFile(get_lock_path(self.project_root))
         self.is_primary = False
         self._observer: Optional[Observer] = None
@@ -412,6 +439,142 @@ class ScryWatcher:
         self._overflow_timer: Optional[threading.Timer] = None
         self._overflow_timer_lock = threading.Lock()
 
+    def _schedule_watches(self, handler: "_Handler") -> None:
+        """Register inotify watches on the project tree.
+
+        When ``_exclude_dirs`` is empty, watches the entire project root
+        recursively (original behaviour).  When ``_exclude_dirs`` is non-empty,
+        builds a selective watch list by walking the first two directory levels
+        of the project root and skipping any subtree whose relative path starts
+        with an excluded prefix.  Excluded directories are never registered with
+        the kernel, so their events never enter the inotify queue — this is the
+        only mechanism that reliably prevents IN_Q_OVERFLOW for high-churn
+        subdirectories on large projects.
+
+        The root is always scheduled non-recursively so top-level file changes
+        (e.g. wake.md, concept.md) are still observed.  For every non-excluded
+        top-level subdirectory a recursive watch is added.  Excluded top-level
+        directories are skipped entirely.  For top-level directories whose NAME
+        is a prefix of an excluded path (e.g. ``agent/`` when excluding
+        ``agent/runtime/tracks``), the directory itself is watched
+        non-recursively and its immediate children that are not excluded get
+        recursive watches — this preserves live watching for siblings like
+        ``agent/design/``.
+        """
+        if self._observer is None:
+            return
+        if not self._exclude_dirs:
+            # Simple case: watch everything recursively.
+            self._observer.schedule(handler, str(self.project_root), recursive=True)
+            return
+
+        # Normalise exclude_dirs to a list for iteration; build a set of
+        # prefixes for quick "is this path an ancestor of an excluded dir?"
+        exc_dirs = list(self._exclude_dirs)
+
+        def _path_is_excluded(rel: str) -> bool:
+            """True if rel is a prefix of any excluded dir or matches exactly."""
+            return any(rel == e or rel.startswith(e + "/") for e in exc_dirs)
+
+        def _path_is_ancestor_of_excluded(rel: str) -> bool:
+            """True if rel is a strict ancestor of any excluded dir."""
+            return any(e.startswith(rel + "/") for e in exc_dirs)
+
+        # Watch project root non-recursively (top-level files like wake.md).
+        try:
+            self._observer.schedule(handler, str(self.project_root), recursive=False)
+        except OSError as exc:
+            print(
+                f"[scry watcher] WARNING: could not watch root {self.project_root}: {exc}",
+                file=sys.stderr,
+            )
+
+        # Walk depth-1 and depth-2 of the project root to build selective
+        # watches.  Depth-2 is needed to handle cases like
+        # exclude_dirs=["agent/runtime/tracks"] where we still want recursive
+        # watches on agent/design/, agent/lessons/, etc.
+        for d1 in sorted(self.project_root.iterdir()):
+            if not d1.is_dir() or d1.name.startswith("."):
+                continue
+            rel1 = d1.name  # depth-1 relative path
+            if _path_is_excluded(rel1):
+                # Entirely excluded — skip.
+                print(
+                    f"[scry watcher] inotify exclusion: skipping {rel1!r} "
+                    "(matched exclude_dirs)",
+                    file=sys.stderr,
+                )
+                continue
+            if not _path_is_ancestor_of_excluded(rel1):
+                # No excluded child — watch this subtree recursively.
+                try:
+                    self._observer.schedule(handler, str(d1), recursive=True)
+                except OSError as exc:
+                    print(
+                        f"[scry watcher] WARNING: could not watch {rel1!r}: {exc}",
+                        file=sys.stderr,
+                    )
+                continue
+            # This dir has an excluded descendant — watch it non-recursively
+            # and descend manually to depth 2.
+            try:
+                self._observer.schedule(handler, str(d1), recursive=False)
+            except OSError as exc:
+                print(
+                    f"[scry watcher] WARNING: could not watch {rel1!r}: {exc}",
+                    file=sys.stderr,
+                )
+            for d2 in sorted(d1.iterdir()):
+                if not d2.is_dir() or d2.name.startswith("."):
+                    continue
+                rel2 = f"{rel1}/{d2.name}"  # depth-2 relative path
+                if _path_is_excluded(rel2):
+                    print(
+                        f"[scry watcher] inotify exclusion: skipping {rel2!r} "
+                        "(matched exclude_dirs)",
+                        file=sys.stderr,
+                    )
+                    continue
+                if not _path_is_ancestor_of_excluded(rel2):
+                    # No excluded child at depth 3+ — watch recursively.
+                    try:
+                        self._observer.schedule(handler, str(d2), recursive=True)
+                    except OSError as exc:
+                        print(
+                            f"[scry watcher] WARNING: could not watch {rel2!r}: {exc}",
+                            file=sys.stderr,
+                        )
+                    continue
+                # This dir has an excluded descendant at depth 3 — watch it
+                # non-recursively and add recursive watches on non-excluded
+                # depth-3 children.  (Depth-3 exclusions are uncommon; if
+                # needed in future, generalise this into a recursive helper.)
+                try:
+                    self._observer.schedule(handler, str(d2), recursive=False)
+                except OSError as exc:
+                    print(
+                        f"[scry watcher] WARNING: could not watch {rel2!r}: {exc}",
+                        file=sys.stderr,
+                    )
+                for d3 in sorted(d2.iterdir()):
+                    if not d3.is_dir() or d3.name.startswith("."):
+                        continue
+                    rel3 = f"{rel2}/{d3.name}"
+                    if _path_is_excluded(rel3):
+                        print(
+                            f"[scry watcher] inotify exclusion: skipping {rel3!r} "
+                            "(matched exclude_dirs)",
+                            file=sys.stderr,
+                        )
+                        continue
+                    try:
+                        self._observer.schedule(handler, str(d3), recursive=True)
+                    except OSError as exc:
+                        print(
+                            f"[scry watcher] WARNING: could not watch {rel3!r}: {exc}",
+                            file=sys.stderr,
+                        )
+
     def start(self, run_cold_scan: bool = True) -> None:
         self.is_primary = self.lock.claim()
         if not self.is_primary:
@@ -428,8 +591,8 @@ class ScryWatcher:
         self._writer_thread.start()
 
         self._observer = Observer()
-        self._observer.schedule(_Handler(self), str(self.project_root), recursive=True)
         self._observer.daemon = True
+        self._schedule_watches(_Handler(self))
         try:
             self._observer.start()
         except OSError as exc:

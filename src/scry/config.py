@@ -230,6 +230,40 @@ def get_link_fix_config(project_root: Path | None = None) -> LinkFixConfig:
 # ---------------------------------------------------------------------------
 
 
+def get_watch_exclude_dirs(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] exclude_dirs list from config.toml.
+
+    Returns a frozenset of directory paths (relative to project root,
+    without trailing slash) that the file-system watcher should NOT
+    register inotify watches for.  Excluding directories prevents kernel
+    inotify IN_Q_OVERFLOW on large projects where high-churn operational
+    directories (e.g. ``agent/runtime/tracks``) generate more events than
+    the kernel queue can hold (default 16 384 events).
+
+    When a directory is excluded from live watching, the daemon's cold
+    scan (``surface(force=False)``) still picks up changes via mtime
+    comparison on every overflow-triggered rescan, so no markers are
+    permanently missed — they are indexed with higher latency.
+
+    Example config.toml entry::
+
+        [watch]
+        exclude_dirs = [
+            "agent/runtime/tracks",
+        ]
+
+    Returns an empty frozenset when the section is absent (safe default:
+    watch the entire project tree).
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    dirs = watch.get("exclude_dirs", [])
+    if not isinstance(dirs, list):
+        return frozenset()
+    # Normalise: strip leading/trailing slashes so comparison is consistent.
+    return frozenset(str(d).strip("/") for d in dirs if isinstance(d, str))
+
+
 def get_watch_exclude_filenames(project_root: Path | None = None) -> frozenset[str]:
     """Read [watch] exclude_filenames list from config.toml.
 

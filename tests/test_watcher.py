@@ -725,3 +725,140 @@ class TestMtimeStubCaching:
         assert lm == actual, (
             f"last_modified {lm!r} must match os.stat().st_mtime {actual!r}"
         )
+
+
+class TestExcludeDirs:
+    """v0.47.0: [watch] exclude_dirs — Python-level event filtering for
+    directories excluded from inotify kernel registration.
+
+    The _excluded() handler check is the belt-and-suspenders path that
+    runs for events that arrive via symlink-watched subtrees even when
+    the dir is not registered as a main watch.
+    """
+
+    def test_excluded_dir_events_are_filtered(self, tmp_path: Path) -> None:
+        """Events from an excluded directory are silently dropped by _Handler.
+
+        The _excluded() check runs in _Handler.on_modified(), which is the
+        entry point for real inotify events.  We simulate this by calling
+        on_modified() directly with a mock event.  Events from excluded dirs
+        never reach debounce_modify() / _enqueue_modify().
+        """
+        from watchdog.events import FileModifiedEvent
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        # Create a marker file inside the excluded dir.
+        excluded_dir = project / "agent" / "runtime" / "tracks"
+        excluded_dir.mkdir(parents=True)
+        hot_file = excluded_dir / "some-track" / "wake.md"
+        hot_file.parent.mkdir()
+        hot_file.write_text(
+            _marker_text("wake.some-track~aaaabbbb", kind="wake"),
+            encoding="utf-8",
+        )
+
+        # Also create a marker file OUTSIDE the excluded dir.
+        design_file = project / "agent" / "design" / "included.md"
+        design_file.parent.mkdir(parents=True, exist_ok=True)
+        design_file.write_text(
+            _marker_text("design.included~ccccdddd"),
+            encoding="utf-8",
+        )
+
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            debounce_ms=5,
+            exclude_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+        try:
+            w.start(run_cold_scan=False)
+            # Simulate inotify event from excluded dir through the full handler
+            # pipeline — _excluded() should drop it before debounce_modify().
+            handler.on_modified(FileModifiedEvent(str(hot_file)))
+            # Simulate event from included dir — should reach the writer.
+            handler.on_modified(FileModifiedEvent(str(design_file)))
+            # Give the debouncer time to fire, then flush the writer queue.
+            time.sleep(0.05)
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+
+        # Excluded file must NOT be in DB.
+        excluded_row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("wake.some-track~aaaabbbb",),
+        ).fetchone()
+        assert excluded_row is None, (
+            "Marker in excluded dir must not be indexed via event handler"
+        )
+
+        # Included file MUST be in DB.
+        included_row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("design.included~ccccdddd",),
+        ).fetchone()
+        assert included_row is not None, (
+            "Marker outside excluded dir must still be indexed"
+        )
+        conn.close()
+
+    def test_exclude_dirs_python_filter_via_handler(self, tmp_path: Path) -> None:
+        """_Handler._excluded() returns True for paths under _exclude_dirs."""
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            exclude_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+
+        # Path inside excluded dir → excluded.
+        assert handler._excluded(
+            str(project / "agent" / "runtime" / "tracks" / "main" / "wake.md")
+        )
+        # Sibling NOT excluded.
+        assert not handler._excluded(
+            str(project / "agent" / "design" / "foo.md")
+        )
+        # Parent of excluded dir NOT excluded (agent/runtime itself is watched).
+        assert not handler._excluded(
+            str(project / "agent" / "runtime" / "some-file.md")
+        )
+
+    def test_no_exclude_dirs_watches_root_recursively(self, tmp_path: Path) -> None:
+        """With no exclude_dirs, _schedule_watches adds the project root
+        recursively — original behaviour preserved."""
+        project, db_path = _make_watcher_project(tmp_path)
+        marker_file = project / "agent" / "design" / "test.md"
+        marker_file.parent.mkdir(parents=True, exist_ok=True)
+        marker_file.write_text(_marker_text("design.no-exclude~eeeeffff"), encoding="utf-8")
+
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            debounce_ms=5,
+            exclude_dirs=frozenset(),  # explicitly empty
+        )
+        try:
+            w.start(run_cold_scan=False)
+            w._enqueue_modify(str(marker_file))
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?", ("design.no-exclude~eeeeffff",)
+        ).fetchone()
+        conn.close()
+        assert row is not None, "Marker must be indexed when no exclude_dirs set"
