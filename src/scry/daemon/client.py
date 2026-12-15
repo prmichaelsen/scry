@@ -169,18 +169,63 @@ def connect_or_spawn(
 
 
 def _spawn_daemon(project_root: Path) -> None:
-    """Launch `scry serve-daemon` in the background (detached)."""
+    """Launch `scry serve-daemon` in the background, double-forked on POSIX.
+
+    **Why double-fork?**  ``subprocess.Popen`` makes the daemon a direct child
+    of the calling process.  When the daemon exits, the kernel keeps its exit
+    status as a zombie until the calling process calls ``waitpid()``.  For
+    short-lived callers (``scry daemon start`` CLI) this is fine — the caller
+    exits quickly and the zombie is immediately reparented to init for reaping.
+    But for long-lived callers (the ``scry serve`` MCP server) the daemon
+    becomes a persistent zombie until the MCP server session ends.
+
+    The double-fork pattern:
+      1. Fork an intermediate child.
+      2. Intermediate child forks the daemon (grandchild) and calls
+         ``os._exit(0)`` immediately.
+      3. The calling process calls ``os.waitpid(intermediate_pid, 0)`` to
+         reap the intermediate child (which has already exited).
+      4. The daemon is reparented to PID 1 (init) when the intermediate
+         child exits.  Init always reaps its children; no zombie.
+
+    On non-POSIX (Windows): ``os.fork`` is absent; fall back to single-fork
+    with ``start_new_session=True``.  Zombie accumulation is not an issue on
+    Windows.
+    """
     env = os.environ.copy()
     env["SCRY_PROJECT_ROOT"] = str(project_root)
 
-    kwargs: dict[str, Any] = {
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "stdin": subprocess.DEVNULL,
-        "env": env,
-        "start_new_session": True,  # detach from parent session / SIGHUP
-    }
-    subprocess.Popen(
-        [sys.executable, "-m", "scry", "serve-daemon"],
-        **kwargs,
-    )
+    if not hasattr(os, "fork"):
+        # Non-POSIX fallback (Windows).
+        subprocess.Popen(
+            [sys.executable, "-m", "scry", "serve-daemon"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        return
+
+    # POSIX: double-fork so daemon is reparented to init.
+    intermediate_pid = os.fork()
+    if intermediate_pid == 0:
+        # --- Intermediate child ---
+        # Detach from the parent's session so the daemon gets its own.
+        os.setsid()
+        # Spawn the daemon; start_new_session=True makes it session leader.
+        subprocess.Popen(
+            [sys.executable, "-m", "scry", "serve-daemon"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        # Exit immediately without running Python teardown.
+        os._exit(0)
+    else:
+        # --- Original process ---
+        # Wait for the short-lived intermediate child.  It exits in
+        # microseconds after Popen; this call never blocks in practice.
+        os.waitpid(intermediate_pid, 0)
