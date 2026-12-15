@@ -149,6 +149,8 @@ from scry.config import (
     get_project_root,
     get_watch_exclude_dirs,
     get_watch_exclude_filenames,
+    get_watch_exclude_subdir_names,
+    get_watch_track_tree_dirs,
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
 
@@ -165,6 +167,12 @@ OVERFLOW_QUEUE_THRESHOLD: int = 256
 # window are debounced into one rescan.  Configurable via ScryWatcher
 # constructor for tests (use a short value like 0.5 to keep tests fast).
 _OVERFLOW_BACKOFF_S: float = 10.0
+
+# Minimum seconds between consecutive full rescans (v0.48.0).
+# After a rescan completes, the next rescan cannot start until this interval
+# has elapsed.  Prevents perpetual back-to-back rescans from starving modify
+# events when overflows recur during a rescan window.
+_RESCAN_COOLDOWN_S: float = 30.0
 
 
 class LockFile:
@@ -298,6 +306,47 @@ class _Handler(FileSystemEventHandler):
                 for d in self.watcher._exclude_dirs
             ):
                 return True
+        # Exclude by directory name component — directories listed in
+        # _exclude_subdir_names are excluded anywhere in the tree.  Belt-and-
+        # suspenders alongside _walk_and_schedule which prevents kernel-level
+        # watch registration, but events from symlink-watched subtrees can
+        # still arrive so we filter here too.
+        if self.watcher._exclude_subdir_names and any(
+            p in self.watcher._exclude_subdir_names for p in rel.parts
+        ):
+            return True
+        # Track-tree dirs (v0.49.0): excluded from the main watch walk but
+        # targeted per-track watches are registered for specific subdirs.
+        # Allow paths that match the per-track watch pattern; exclude all others
+        # (including .instances/, state files, timestamps, locks, etc.).
+        if self.watcher._track_tree_dirs:
+            rel_str = str(rel)
+            for td in self.watcher._track_tree_dirs:
+                if rel_str == td or rel_str.startswith(td + "/"):
+                    if rel_str == td:
+                        return True  # the tree root dir itself — not a file
+                    suffix = rel_str[len(td) + 1:]  # e.g. "scry-worker/reports/foo.md"
+                    parts = Path(suffix).parts
+                    if not parts:
+                        return True
+                    # Dot-dirs and EXCLUDED_DIRS at any path level are always excluded.
+                    if any(p in EXCLUDED_DIRS or p.startswith(".") for p in parts):
+                        return True
+                    # Allow files directly in the track tree root (e.g. AUDITOR_ROADMAP.md).
+                    if len(parts) == 1:
+                        return False
+                    # Allow files directly in a track dir (wake.md, canary.md, etc.).
+                    if len(parts) == 2:
+                        return False
+                    # Allow files anywhere under track/reports/ (recursive watch).
+                    if parts[1] == "reports":
+                        return False
+                    # Allow files directly in track/inbox/ (non-recursive watch).
+                    if parts[1] == "inbox" and len(parts) == 3:
+                        return False
+                    # Exclude everything else (.instances already caught by dot
+                    # check; also excludes state/, followup/, .consumed/, etc.).
+                    return True
         return False
 
     def on_modified(self, event: FileSystemEvent) -> None:
@@ -309,6 +358,21 @@ class _Handler(FileSystemEventHandler):
         if self._excluded(event.src_path):
             return
         if event.is_directory:
+            created = Path(event.src_path)
+            # Check if this is a new track directory under a track tree (v0.49.0).
+            # When a new track dir appears directly under a watch_track_tree_dirs
+            # path, register its targeted watches immediately so wake reports,
+            # wake.md, and inbox messages are live-indexed from first write.
+            if self.watcher._track_tree_dirs:
+                for td_rel in self.watcher._track_tree_dirs:
+                    td_abs = self.watcher.project_root / td_rel
+                    try:
+                        rel = created.relative_to(td_abs)
+                    except ValueError:
+                        continue
+                    if len(rel.parts) == 1 and not rel.parts[0].startswith("."):
+                        self.watcher._add_track_watches(created)
+                        return
             # New directory created — check if it's a symlink to a directory
             # (watchdog fires on_created with is_directory=True for dir symlinks on Linux)
             self.watcher._schedule_for_symlink(event.src_path)
@@ -375,8 +439,10 @@ class ScryWatcher:
         debounce_ms: int = DEBOUNCE_MS,
         exclude_filenames: Optional[frozenset] = None,
         exclude_dirs: Optional[frozenset] = None,
+        exclude_subdir_names: Optional[frozenset] = None,
         overflow_backoff_s: float = _OVERFLOW_BACKOFF_S,
         periodic_rescan_s: Optional[int] = None,
+        track_tree_dirs: Optional[frozenset] = None,
     ) -> None:
         self.project_root = project_root or get_project_root()
         self.db_path = db_path or get_db_path()
@@ -402,6 +468,38 @@ class ScryWatcher:
             self._exclude_dirs: frozenset = get_watch_exclude_dirs(self.project_root)
         else:
             self._exclude_dirs = frozenset(exclude_dirs)
+        # Directory bare names (e.g. ".instances") to exclude from inotify
+        # watching anywhere in the project tree.  When non-empty,
+        # _schedule_watches() uses a manual recursive walk instead of a single
+        # recursive=True call, skipping directories whose basename is in this
+        # set (and all dot-directories, which are always excluded).  This
+        # prevents IN_Q_OVERFLOW from high-churn subdirectories that exist
+        # under many parent paths without needing to enumerate each parent in
+        # exclude_dirs.  None → load from config [watch] exclude_subdir_names.
+        if exclude_subdir_names is None:
+            self._exclude_subdir_names: frozenset = get_watch_exclude_subdir_names(
+                self.project_root
+            )
+        else:
+            self._exclude_subdir_names = frozenset(exclude_subdir_names)
+        # Track-tree dirs (v0.49.0): paths that use per-track selective watches.
+        # For each listed dir, _setup_track_tree_watches() registers targeted
+        # watches on track roots, reports/, and inbox/ — never .instances/ or
+        # other high-churn state.  Treated like _exclude_dirs in _schedule_watches()
+        # (skipped by the depth walk) but then handled selectively.
+        # None → load from config [watch] watch_track_tree_dirs.
+        if track_tree_dirs is None:
+            self._track_tree_dirs: frozenset = get_watch_track_tree_dirs(self.project_root)
+        else:
+            self._track_tree_dirs = frozenset(track_tree_dirs)
+        # Set of track dir abs-path strings already registered (dedup guard for
+        # _add_track_watches() called from multiple paths).
+        self._track_watches: set[str] = set()
+        self._track_watches_lock = threading.Lock()
+        # Rescan cooldown timestamp (v0.48.0).  Monotonic time of the last
+        # completed rescan.  Initialised to (now - cooldown) so the first
+        # rescan is schedulable immediately.
+        self._last_rescan_time: float = time.monotonic() - _RESCAN_COOLDOWN_S
         self.lock = LockFile(get_lock_path(self.project_root))
         self.is_primary = False
         self._observer: Optional[Observer] = None
@@ -472,17 +570,23 @@ class ScryWatcher:
         non-recursively and its immediate children that are not excluded get
         recursive watches — this preserves live watching for siblings like
         ``agent/design/``.
+
+        Note: ``_exclude_subdir_names`` (v0.48.0) only affects Python-level
+        event filtering in ``_Handler._excluded()``.  Kernel watch registration
+        always uses the depth-limited ``_exclude_dirs`` mechanism here.
         """
         if self._observer is None:
             return
-        if not self._exclude_dirs:
+        if not self._exclude_dirs and not self._track_tree_dirs:
             # Simple case: watch everything recursively.
             self._observer.schedule(handler, str(self.project_root), recursive=True)
             return
 
-        # Normalise exclude_dirs to a list for iteration; build a set of
-        # prefixes for quick "is this path an ancestor of an excluded dir?"
-        exc_dirs = list(self._exclude_dirs)
+        # Normalise to a list for iteration.  _track_tree_dirs paths are treated
+        # exactly like _exclude_dirs in this walk: the main observer never
+        # registers recursive watches for them.  Per-track targeted watches are
+        # added by _setup_track_tree_watches() after this method returns.
+        exc_dirs = list(self._exclude_dirs | self._track_tree_dirs)
 
         def _path_is_excluded(rel: str) -> bool:
             """True if rel is a prefix of any excluded dir or matches exactly."""
@@ -616,6 +720,11 @@ class ScryWatcher:
             self._observer = None
         # DR11: schedule observers for any existing symlinks under agent/projects/
         self._setup_existing_symlink_observers()
+        # v0.49.0: targeted per-track watches for watch_track_tree_dirs paths.
+        for _td_rel in self._track_tree_dirs:
+            _td_abs = self.project_root / _td_rel
+            if _td_abs.is_dir():
+                self._setup_track_tree_watches(_td_abs)
         if run_cold_scan:
             # Run cold scan in a background thread so the MCP server can start
             # accepting connections immediately. Large projects (many symlinked
@@ -653,6 +762,85 @@ class ScryWatcher:
         for entry in projects_dir.iterdir():
             if entry.is_symlink() and entry.is_dir():
                 self._schedule_for_symlink(str(entry))
+
+    def _setup_track_tree_watches(self, tree_root: Path) -> None:
+        """v0.49.0: Register targeted per-track watches for a track tree dir.
+
+        Called for each path in ``_track_tree_dirs`` after the main
+        ``_schedule_watches()`` call.  Registers:
+
+        - One non-recursive watch on ``tree_root`` to detect new track dirs.
+        - For each immediate non-hidden subdir: ``_add_track_watches()`` sets
+          up per-track targeted watches.
+
+        This eliminates inotify IN_Q_OVERFLOW from high-churn dirs like
+        ``.instances/`` (never registered) while keeping live indexing for
+        markers in reports/, wake.md, inbox/, and canary.md.
+        """
+        if self._observer is None:
+            return
+        # Non-recursive watch on the tree root so new track directories
+        # trigger on_created() → _add_track_watches().
+        try:
+            self._observer.schedule(_Handler(self), str(tree_root), recursive=False)
+        except OSError as exc:
+            print(
+                f"[scry watcher] WARNING: could not watch track tree {tree_root}: {exc}",
+                file=sys.stderr,
+            )
+            return
+        # Register targeted watches for all existing track directories.
+        for entry in sorted(tree_root.iterdir()):
+            if entry.is_dir() and not entry.name.startswith("."):
+                self._add_track_watches(entry)
+
+    def _add_track_watches(self, track_dir: Path) -> None:
+        """v0.49.0: Register targeted watches for one track directory.
+
+        Idempotent — a second call for the same track_dir is a no-op.
+
+        Watches registered:
+        1. ``track_dir/`` non-recursive — files directly in the track root:
+           wake.md, canary.md, state changes.
+        2. ``track_dir/reports/`` recursive — wake reports and other reports
+           carrying @scry.entry markers.  Skipped if the dir does not exist
+           yet (periodic rescan provides coverage until it is created).
+        3. ``track_dir/inbox/`` non-recursive — incoming inbox messages.
+           Skipped if absent.
+
+        Intentionally NOT watched: .instances/ (high-churn state files that
+        never carry markers), gate-log.jsonl, timestamps, lock files (covered
+        by exclude_filenames filter at the handler level).
+        """
+        if self._observer is None:
+            return
+        track_key = str(track_dir)
+        with self._track_watches_lock:
+            if track_key in self._track_watches:
+                return
+            self._track_watches.add(track_key)
+        # 1. Track root (non-recursive): wake.md, canary.md, state changes.
+        try:
+            self._observer.schedule(_Handler(self), str(track_dir), recursive=False)
+        except OSError as exc:
+            print(
+                f"[scry watcher] WARNING: could not watch track {track_dir.name}: {exc}",
+                file=sys.stderr,
+            )
+        # 2. Reports dir (recursive): wake reports with @scry.entry markers.
+        reports_dir = track_dir / "reports"
+        if reports_dir.is_dir():
+            try:
+                self._observer.schedule(_Handler(self), str(reports_dir), recursive=True)
+            except OSError:
+                pass
+        # 3. Inbox dir (non-recursive): incoming messages.
+        inbox_dir = track_dir / "inbox"
+        if inbox_dir.is_dir():
+            try:
+                self._observer.schedule(_Handler(self), str(inbox_dir), recursive=False)
+            except OSError:
+                pass
 
     def _schedule_for_symlink(self, symlink_path: str) -> None:
         """DR11: Add a watch on a directory symlink's resolved target.
@@ -790,9 +978,20 @@ class ScryWatcher:
         self._write_queue.put((1, next(self._write_seq), ("delete", abs_path)))
 
     def _schedule_rescan(self, reason: str = "") -> None:
-        """Schedule a full surface() rescan via the writer queue (idempotent)."""
+        """Schedule a full surface() rescan via the writer queue (idempotent).
+
+        Respects a cooldown window (``_RESCAN_COOLDOWN_S``) after the previous
+        rescan completed: if the cooldown has not elapsed, the request is
+        silently dropped.  This prevents perpetual back-to-back rescans from
+        starving modify events when overflows recur during a rescan window.
+        A new overflow signal that arrives after the cooldown expires will
+        successfully schedule the next rescan.
+        """
         with self._rescan_lock:
             if self._rescan_pending:
+                return
+            # Cooldown: suppress if the last rescan finished too recently.
+            if time.monotonic() - self._last_rescan_time < _RESCAN_COOLDOWN_S:
                 return
             self._rescan_pending = True
         if reason:
@@ -961,15 +1160,16 @@ class ScryWatcher:
                             print(f"[scry watcher] {_msg}", file=sys.stderr)
                             self._write_index_heartbeat()
                         finally:
-                            # Always clear _rescan_pending, even on failure.
-                            # Without this, a failed surface() leaves
-                            # _rescan_pending=True forever, silently blocking
-                            # all future overflow rescans. The watcher then
-                            # stops catching up on missed events indefinitely
-                            # — heartbeat stays fresh (written by other events)
-                            # but new writes are never indexed.  (v0.42.0 fix)
+                            # Always clear _rescan_pending and record completion
+                            # time, even on failure.  Without clearing pending,
+                            # a failed surface() leaves _rescan_pending=True
+                            # forever, silently blocking all future overflow
+                            # rescans.  Recording _last_rescan_time starts the
+                            # cooldown window to prevent back-to-back rescans
+                            # from starving modify events.  (v0.42.0 + v0.48.0)
                             with self._rescan_lock:
                                 self._rescan_pending = False
+                                self._last_rescan_time = time.monotonic()
                 except Exception as exc:
                     # Reset the connection after any error so the writer loop
                     # can continue processing subsequent events.

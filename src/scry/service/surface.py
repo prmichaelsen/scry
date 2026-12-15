@@ -24,6 +24,7 @@ from scry.config import (
     get_link_fix_config,
     get_marker_scopes,
     get_project_root,
+    get_scan_exclude_dirs,
     get_watch_exclude_dirs,
 )
 from scry.domain.markers import (
@@ -1030,11 +1031,18 @@ def surface(
         visited_paths: set[str] = set()
         counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
-        # Load exclude_dirs from config so the walk skips the same directories
-        # the inotify watcher skips.  This prevents the scan from descending
-        # into excluded trees (e.g. agent/projects with 29 linked projects) and
-        # spending many minutes on node_modules/src/dist traversal.
-        _walk_exclude_dirs = get_watch_exclude_dirs(root)
+        # Load scan_exclude_dirs from config to prune external project trees
+        # (e.g. agent/projects) that have their own scry daemons and would
+        # otherwise add minutes of node_modules/src/dist traversal.
+        #
+        # NOTE: scan_exclude_dirs is intentionally SEPARATE from watch
+        # exclude_dirs.  Watch exclusions (e.g. "agent/runtime/tracks") are
+        # about preventing inotify IN_Q_OVERFLOW, not about skipping markers.
+        # The periodic rescan must still walk tracks/ so wake reports, lessons,
+        # and other @scry.entry markers in that tree stay indexed.
+        # get_scan_exclude_dirs() falls back to get_watch_exclude_dirs() when
+        # scan_exclude_dirs is not explicitly configured (backward compat).
+        _walk_exclude_dirs = get_scan_exclude_dirs(root)
 
         if path is None:
             # Full walk: warnings are derived state — wipe and rebuild from scratch.

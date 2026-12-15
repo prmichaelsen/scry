@@ -295,6 +295,116 @@ def get_watch_exclude_filenames(project_root: Path | None = None) -> frozenset[s
     return frozenset(str(n) for n in names if isinstance(n, str))
 
 
+def get_scan_exclude_dirs(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] scan_exclude_dirs from config.toml.
+
+    Returns directory paths (relative to project root, no trailing slash) that
+    ``surface()`` should skip during index scans.  This is intentionally
+    separate from ``get_watch_exclude_dirs()``: watch exclusions are about
+    preventing inotify IN_Q_OVERFLOW from high-churn directories; scan
+    exclusions are about not spending minutes re-walking external project trees
+    that have their own scry daemons and are not expected to carry this
+    project's markers.
+
+    **When ``scan_exclude_dirs`` is absent from config.toml**, the function
+    falls back to ``get_watch_exclude_dirs()`` so existing configs that only
+    set ``exclude_dirs`` keep the previous behavior unchanged.
+
+    Example config.toml entry (opt-in selective scanning)::
+
+        [watch]
+        # Watch exclusion: high-churn dirs that must not be inotify-watched.
+        exclude_dirs = ["agent/projects", "agent/runtime/tracks"]
+
+        # Scan exclusion: external project trees that need not be scanned
+        # by THIS daemon (each has its own scry daemon).  Tracks tree is
+        # intentionally NOT listed here so periodic rescans still index
+        # wake reports, lessons, and other markers under tracks/.
+        scan_exclude_dirs = ["agent/projects"]
+
+    Returns an empty frozenset when both keys are absent (safe default:
+    scan everything).
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    if "scan_exclude_dirs" in watch:
+        dirs = watch.get("scan_exclude_dirs", [])
+        if not isinstance(dirs, list):
+            return frozenset()
+        return frozenset(str(d).strip("/") for d in dirs if isinstance(d, str))
+    # Backward-compat fallback: if scan_exclude_dirs is not set, behave as
+    # before (use the same exclusion as watch).
+    return get_watch_exclude_dirs(project_root)
+
+
+def get_watch_exclude_subdir_names(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] exclude_subdir_names list from config.toml.
+
+    Returns a frozenset of bare directory *names* (not full paths) that the
+    file-system watcher should never register with the kernel inotify API,
+    wherever they appear in the project tree.  Unlike ``exclude_dirs``, which
+    matches a fixed relative path from the project root, these names match
+    any directory at any depth whose basename equals one of the listed names.
+
+    When this set is non-empty ``ScryWatcher._schedule_watches()`` falls back
+    from a single recursive ``observer.schedule(recursive=True)`` call to a
+    manual depth-first walk that skips matching directories before passing
+    them to the kernel.  This prevents IN_Q_OVERFLOW from high-churn runtime
+    directories (e.g. ``.instances/``) that exist under many parent paths
+    without requiring the caller to enumerate every parent.
+
+    Note: dot-directories (names starting with ``"."``) are always skipped by
+    the recursive walk regardless of this setting.  ``.instances`` therefore
+    does not need to be listed here, but adding it is harmless and documents
+    intent.
+
+    Example config.toml entry::
+
+        [watch]
+        exclude_subdir_names = [".instances"]
+
+    Returns an empty frozenset when the section or key is absent (safe
+    default: no additional name-based exclusions).
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    names = watch.get("exclude_subdir_names", [])
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(str(n) for n in names if isinstance(n, str))
+
+
+def get_watch_track_tree_dirs(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] watch_track_tree_dirs from config.toml.
+
+    Returns relative paths that should use per-track selective watching
+    instead of a full recursive watch or full exclusion.  For each listed
+    directory the daemon registers:
+
+    - One non-recursive watch on the tree root to detect new track dirs.
+    - Per existing track subdir: non-recursive on the track root (wake.md,
+      canary.md), recursive on track/reports/, and non-recursive on
+      track/inbox/.
+
+    This pattern suits the ACP ``agent/runtime/tracks/`` tree: markers live
+    in reports/ and the track root, while high-churn operational state lives
+    in .instances/ (never watched).
+
+    Example config.toml entry::
+
+        [watch]
+        watch_track_tree_dirs = ["agent/runtime/tracks"]
+
+    Returns an empty frozenset when the section or key is absent.
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    dirs = watch.get("watch_track_tree_dirs", [])
+    if not isinstance(dirs, list):
+        return frozenset()
+    return frozenset(str(d).strip("/") for d in dirs if isinstance(d, str))
+
+
 def get_periodic_rescan_s(project_root: Path | None = None) -> int:
     """Read [watch] periodic_rescan_s from config.toml.
 

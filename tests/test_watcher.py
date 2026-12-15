@@ -15,6 +15,13 @@ v0.35.0 additions:
 v0.37.0 additions:
   - mtime-stub caching: surface() inserts mtime rows for excluded files so
     subsequent rescans skip them, preventing 5-min overflow rescan stalls
+
+v0.49.0 additions:
+  - track tree dirs: targeted per-track watches for watch_track_tree_dirs
+    paths — registers non-recursive on tree root, non-recursive on each
+    track root, recursive on track/reports/, non-recursive on track/inbox/.
+    .instances/ and other high-churn dirs never enter the kernel queue.
+    Canary at track root is indexed within seconds, not via periodic rescan.
 """
 from __future__ import annotations
 
@@ -862,3 +869,343 @@ class TestExcludeDirs:
         ).fetchone()
         conn.close()
         assert row is not None, "Marker must be indexed when no exclude_dirs set"
+
+
+class TestExcludeSubdirNames:
+    """v0.48.0: [watch] exclude_subdir_names — name-based directory exclusion
+    anywhere in the project tree.
+
+    _exclude_subdir_names skips directories whose basename matches, wherever
+    they appear, preventing kernel inotify registration and Python-level event
+    delivery for high-churn dirs like .instances/.
+    """
+
+    def test_exclude_subdir_names_python_filter_via_handler(
+        self, tmp_path: Path
+    ) -> None:
+        """_Handler._excluded() returns True for paths under a subdir name in
+        _exclude_subdir_names."""
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            exclude_subdir_names=frozenset({".instances"}),
+        )
+        handler = _Handler(w)
+
+        # Path deep inside a .instances dir → excluded.
+        assert handler._excluded(
+            str(
+                project
+                / "agent"
+                / "runtime"
+                / "tracks"
+                / "main"
+                / ".instances"
+                / "1"
+                / "status.yaml"
+            )
+        )
+        # Path in a normal (non-excluded) dir → not excluded.
+        assert not handler._excluded(
+            str(project / "agent" / "design" / "foo.md")
+        )
+        # Path in tracks root itself → not excluded (only .instances sub is).
+        assert not handler._excluded(
+            str(
+                project / "agent" / "runtime" / "tracks" / "main" / "wake.md"
+            )
+        )
+
+    def test_excluded_subdir_name_events_filtered(self, tmp_path: Path) -> None:
+        """Events originating inside a named excluded subdir are dropped.
+
+        Simulates an inotify on_modified() event from inside a .instances
+        subdirectory and verifies the marker is NOT indexed, while a sibling
+        file in a non-excluded path IS indexed.
+        """
+        from watchdog.events import FileModifiedEvent
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        # File inside .instances — should be filtered.
+        inst_dir = (
+            project
+            / "agent"
+            / "runtime"
+            / "tracks"
+            / "main"
+            / ".instances"
+            / "1"
+        )
+        inst_dir.mkdir(parents=True)
+        inst_file = inst_dir / "status.yaml"
+        # status.yaml is not a marker; write a marker here to verify exclusion
+        # is by DIRECTORY path, not by filename.
+        inst_file.write_text(
+            _marker_text("internal.inst-state~11112222", kind="internal"),
+            encoding="utf-8",
+        )
+
+        # File in tracks root — should NOT be filtered.
+        track_dir = project / "agent" / "runtime" / "tracks" / "main"
+        track_wake = track_dir / "wake.md"
+        track_wake.write_text(
+            _marker_text("wake.main~33334444", kind="wake"),
+            encoding="utf-8",
+        )
+
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            debounce_ms=5,
+            exclude_subdir_names=frozenset({".instances"}),
+        )
+        handler = _Handler(w)
+        try:
+            w.start(run_cold_scan=False)
+            # Event from .instances — must be dropped.
+            handler.on_modified(FileModifiedEvent(str(inst_file)))
+            # Event from tracks root — must be processed.
+            handler.on_modified(FileModifiedEvent(str(track_wake)))
+            time.sleep(0.05)
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+
+        excluded_row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("internal.inst-state~11112222",),
+        ).fetchone()
+        assert excluded_row is None, (
+            "Marker inside .instances must not be indexed when "
+            ".instances is in exclude_subdir_names"
+        )
+
+        included_row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("wake.main~33334444",),
+        ).fetchone()
+        assert included_row is not None, (
+            "Marker in track root (outside .instances) must be indexed"
+        )
+        conn.close()
+
+    def test_exclude_subdir_names_and_exclude_dirs_compose(
+        self, tmp_path: Path
+    ) -> None:
+        """_exclude_subdir_names and _exclude_dirs can be used together;
+        both exclusions apply independently."""
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            exclude_dirs=frozenset({"agent/projects"}),
+            exclude_subdir_names=frozenset({".instances"}),
+        )
+        handler = _Handler(w)
+
+        # Excluded by exclude_dirs.
+        assert handler._excluded(
+            str(project / "agent" / "projects" / "iris" / "README.md")
+        )
+        # Excluded by exclude_subdir_names.
+        assert handler._excluded(
+            str(
+                project
+                / "agent"
+                / "runtime"
+                / "tracks"
+                / "main"
+                / ".instances"
+                / "1"
+                / "wake.lock"
+            )
+        )
+        # Neither exclusion matches — not excluded.
+        assert not handler._excluded(
+            str(project / "agent" / "design" / "reflection.md")
+        )
+
+
+class TestTrackTreeDirs:
+    """v0.49.0: [watch] watch_track_tree_dirs — targeted per-track watches.
+
+    For each listed dir the daemon registers targeted watches instead of
+    a full recursive watch (overflow risk) or full exclusion (canary
+    latency > 120s).  The _Handler._excluded() logic allows:
+      - Files directly in the track root (wake.md, canary.md)
+      - Files directly in track/reports/ and deeper (recursive reports watch)
+      - Files directly in track/inbox/ (non-recursive inbox watch)
+    And excludes:
+      - .instances/ and all sub-paths
+      - Other sub-subdirs (gate-logs, followup, etc.)
+    """
+
+    def test_handler_excluded_topology(self, tmp_path: Path) -> None:
+        """_Handler._excluded() correctly allows/rejects by path topology."""
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            track_tree_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+
+        td = project / "agent" / "runtime" / "tracks"
+
+        # Track root files (wake.md, canary.md) → NOT excluded.
+        assert not handler._excluded(str(td / "main" / "wake.md"))
+        assert not handler._excluded(str(td / "scry-health-monitor" / "canary.md"))
+
+        # Directly in track/reports/ → NOT excluded.
+        assert not handler._excluded(
+            str(td / "main" / "reports" / "2026-01-01-wake.md")
+        )
+        # Deeper under track/reports/ → NOT excluded (recursive watch).
+        assert not handler._excluded(
+            str(td / "main" / "reports" / "subdir" / "nested.md")
+        )
+
+        # Directly in track/inbox/ → NOT excluded.
+        assert not handler._excluded(
+            str(td / "main" / "inbox" / "2026-01-01-msg.md")
+        )
+
+        # .instances/ → EXCLUDED.
+        assert handler._excluded(
+            str(td / "main" / ".instances" / "1" / "status.yaml")
+        )
+
+        # Other subdirs (followup, state, etc.) → EXCLUDED.
+        assert handler._excluded(str(td / "main" / "followup" / "task.md"))
+        assert handler._excluded(str(td / "main" / "state" / "decisions.yaml"))
+
+        # inbox sub-subdir (e.g. inbox/.consumed/) → EXCLUDED.
+        assert handler._excluded(
+            str(td / "main" / "inbox" / ".consumed" / "old-msg.md")
+        )
+
+    def test_track_root_file_indexed_via_event(self, tmp_path: Path) -> None:
+        """A wake.md at the track root (canary equivalent) is indexed when
+        a modified event is simulated through the handler."""
+        from watchdog.events import FileModifiedEvent
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        tracks_dir = project / "agent" / "runtime" / "tracks"
+        tracks_dir.mkdir(parents=True)
+        track_dir = tracks_dir / "main"
+        track_dir.mkdir()
+
+        canary = track_dir / "canary.md"
+        canary.write_text(
+            _marker_text("wake.main-canary~aabbccdd", kind="wake"),
+            encoding="utf-8",
+        )
+
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            debounce_ms=5,
+            track_tree_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+        try:
+            w.start(run_cold_scan=False)
+            handler.on_modified(FileModifiedEvent(str(canary)))
+            time.sleep(0.05)
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("wake.main-canary~aabbccdd",),
+        ).fetchone()
+        conn.close()
+        assert row is not None, "Canary file at track root must be indexed"
+
+    def test_instances_dir_excluded_via_event(self, tmp_path: Path) -> None:
+        """Events from .instances/ are dropped even with track_tree_dirs set."""
+        from watchdog.events import FileModifiedEvent
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+
+        tracks_dir = project / "agent" / "runtime" / "tracks"
+        inst_dir = tracks_dir / "main" / ".instances" / "1"
+        inst_dir.mkdir(parents=True)
+        inst_file = inst_dir / "status.yaml"
+        # Give it a marker to ensure only the exclusion rule blocks indexing.
+        inst_file.write_text(
+            _marker_text("internal.inst-state~eeff0011", kind="internal"),
+            encoding="utf-8",
+        )
+
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            debounce_ms=5,
+            track_tree_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+        try:
+            w.start(run_cold_scan=False)
+            handler.on_modified(FileModifiedEvent(str(inst_file)))
+            time.sleep(0.05)
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT id FROM scry__doc WHERE id = ?",
+            ("internal.inst-state~eeff0011",),
+        ).fetchone()
+        conn.close()
+        assert row is None, ".instances/ marker must NOT be indexed"
+
+    def test_track_tree_dirs_and_exclude_dirs_compose(
+        self, tmp_path: Path
+    ) -> None:
+        """track_tree_dirs and exclude_dirs can be active simultaneously."""
+        from scry.service.watcher import _Handler
+
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project,
+            db_path=db_path,
+            exclude_dirs=frozenset({"agent/projects"}),
+            track_tree_dirs=frozenset({"agent/runtime/tracks"}),
+        )
+        handler = _Handler(w)
+
+        td = project / "agent" / "runtime" / "tracks"
+
+        # Excluded by exclude_dirs.
+        assert handler._excluded(
+            str(project / "agent" / "projects" / "iris" / "README.md")
+        )
+        # Track root file — NOT excluded by track_tree_dirs.
+        assert not handler._excluded(str(td / "main" / "wake.md"))
+        # .instances/ — excluded by track_tree_dirs topology.
+        assert handler._excluded(
+            str(td / "main" / ".instances" / "1" / "status.yaml")
+        )
+        # Normal design file — not excluded by either.
+        assert not handler._excluded(
+            str(project / "agent" / "design" / "reflection.md")
+        )
