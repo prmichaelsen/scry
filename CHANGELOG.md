@@ -6,6 +6,25 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.47.2] - 2026-12-15
+
+### Fixed
+
+- **`surface()` and `_walk_project()` now respect `exclude_dirs` config.**
+  `_walk_project()` uses `os.walk(followlinks=True)`, which follows all
+  directory symlinks. On the reflection project, `agent/projects/` contains
+  29 symlinks to external project trees (iris, stagebase, cleanbook-tanstack
+  with pnpm node_modules, etc.). Even with `agent/projects` in `exclude_dirs`,
+  the daemon's catch-up scan was descending into all 29 linked projects,
+  eventually reaching millions of files and hanging at 95% CPU for 10+ minutes
+  without completing. Added `exclude_dirs` parameter to `_walk_project()`: dirs
+  whose apparent path (relative to project root, through symlinks) matches an
+  `exclude_dirs` entry are pruned from `os.walk`'s `dirnames` before descent.
+  `surface()` loads `get_watch_exclude_dirs()` automatically and passes it to
+  `_walk_project()`, making the scan and the inotify-watch set consistent.
+  Result: reflection project scan goes from 100k+ files (timeout) to 2190 files
+  in 1.3 seconds with `exclude_dirs = ["agent/runtime/tracks", "agent/projects"]`.
+
 ## [0.47.1] - 2026-12-15
 
 ### Fixed

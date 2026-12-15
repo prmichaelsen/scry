@@ -24,6 +24,7 @@ from scry.config import (
     get_link_fix_config,
     get_marker_scopes,
     get_project_root,
+    get_watch_exclude_dirs,
 )
 from scry.domain.markers import (
     AnchorMarker,
@@ -217,8 +218,25 @@ def _matches_scope_globs(rel_path: str, globs: ScopeGlobs) -> bool:
     return True
 
 
-def _walk_project(root: Path) -> Iterable[Path]:
-    """Walk project tree following symlinks, with .gitignore and .scryignore filtering."""
+def _walk_project(
+    root: Path,
+    exclude_dirs: "frozenset[str] | None" = None,
+) -> Iterable[Path]:
+    """Walk project tree following symlinks, with .gitignore and .scryignore filtering.
+
+    Args:
+        root: Project root to walk from.
+        exclude_dirs: Optional set of directory paths (relative to *root*,
+            without trailing slash) to skip entirely during the walk.  When
+            provided, any directory whose apparent path relative to ``root``
+            matches or is prefixed by an entry in ``exclude_dirs`` is pruned
+            from ``dirnames`` before descent — neither that directory nor any
+            of its descendants are yielded.  Intended for the same set as
+            ``[watch] exclude_dirs`` in config.toml so the scan and the
+            inotify-watch registration use consistent exclusions.  ``None``
+            means no extra directory exclusions (fall back to the existing
+            ``EXCLUDED_DIRS`` and gitignore filtering).
+    """
     visited: set[Path] = set()
     gitignore_specs: dict[Path, Any] = {}
     scryignore_specs: dict[Path, Any] = {}
@@ -230,6 +248,25 @@ def _walk_project(root: Path) -> Iterable[Path]:
             dirnames[:] = []
             continue
         visited.add(real)
+
+        # Compute apparent relative path (through symlinks, not resolved).
+        # os.walk with followlinks=True uses the original (symlink) path, so
+        # dp is always relative to root even when descending into symlinks.
+        try:
+            rel_dp = str(dp.relative_to(root))
+            if rel_dp == ".":
+                rel_dp = ""
+        except ValueError:
+            rel_dp = ""
+
+        # Prune this whole subtree if it matches an excluded dir.
+        if exclude_dirs and rel_dp:
+            if any(
+                rel_dp == e or rel_dp.startswith(e + "/")
+                for e in exclude_dirs
+            ):
+                dirnames[:] = []
+                continue
 
         spec = _load_gitignore_spec(dp)
         if spec is not None:
@@ -243,6 +280,15 @@ def _walk_project(root: Path) -> Iterable[Path]:
             d for d in dirnames
             if d not in EXCLUDED_DIRS
             and not d.startswith(".")
+            # Prune dirs whose relative path matches an excluded dir prefix.
+            and (
+                not exclude_dirs
+                or not any(
+                    (f"{rel_dp}/{d}" if rel_dp else d) == e
+                    or (f"{rel_dp}/{d}" if rel_dp else d).startswith(e + "/")
+                    for e in exclude_dirs
+                )
+            )
             and (
                 (dp / d).is_symlink()
                 or (
@@ -984,17 +1030,36 @@ def surface(
         visited_paths: set[str] = set()
         counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
+        # Load exclude_dirs from config so the walk skips the same directories
+        # the inotify watcher skips.  This prevents the scan from descending
+        # into excluded trees (e.g. agent/projects with 29 linked projects) and
+        # spending many minutes on node_modules/src/dist traversal.
+        _walk_exclude_dirs = get_watch_exclude_dirs(root)
+
         if path is None:
             # Full walk: warnings are derived state — wipe and rebuild from scratch.
             _wconn.execute("DELETE FROM scry__warning")
-            files_iter: Iterable[Path] = _walk_project(root)
+            files_iter: Iterable[Path] = _walk_project(root, exclude_dirs=_walk_exclude_dirs)
         elif scope_is_file:
             # Single file: _record_warnings in reindex_file handles per-file cleanup.
             files_iter = [abs_scope]  # type: ignore[assignment]
         else:
             # Directory subtree.
             assert abs_scope is not None
-            files_iter = _walk_project(abs_scope)
+            # For a scoped walk, only apply exclude_dirs if the scope itself is
+            # not inside an excluded dir (avoid masking explicit targeted scans).
+            try:
+                scope_rel = str(abs_scope.relative_to(root))
+            except ValueError:
+                scope_rel = ""
+            _scope_in_excluded = bool(_walk_exclude_dirs) and any(
+                scope_rel == e or scope_rel.startswith(e + "/")
+                for e in _walk_exclude_dirs
+            )
+            files_iter = _walk_project(
+                abs_scope,
+                exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
+            )
 
         # Load mtime cache from conn (the live DB) so Option A mtime-skip is
         # preserved. In rebuild mode conn is the live DB; in non-rebuild mode it
