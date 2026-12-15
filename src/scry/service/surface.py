@@ -7,10 +7,24 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+class RebuildAbortedError(RuntimeError):
+    """Raised when surface(rebuild=True) aborts due to a safety guard.
+
+    Currently raised when the new database has fewer docs than the predecessor
+    and --force was not passed (doc-count regression guard).
+    """
+    pass
 
 from scry.config import (
     BINARY_SNIFF_BYTES,
@@ -1069,13 +1083,23 @@ def surface(
                 exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
             )
 
-        # Load mtime cache from conn (the live DB) so Option A mtime-skip is
-        # preserved. In rebuild mode conn is the live DB; in non-rebuild mode it
-        # is also the write target — the mtime source is always correct.
+        # Load mtime cache from _wconn so Option A mtime-skip is preserved
+        # for incremental (non-rebuild) updates while ensuring a fresh rebuild
+        # re-indexes every file.
+        #
+        # In non-rebuild mode _wconn IS conn (the live DB), so the cache is
+        # populated from prior surface runs and unchanged files are skipped
+        # on subsequent calls — the existing behaviour.
+        #
+        # In rebuild mode _wconn is the brand-new project.db.new (no rows).
+        # Loading from _wconn gives an EMPTY cache, so EVERY file is
+        # re-indexed into the new DB.  This fixes the "27,956 files skipped /
+        # 6 docs indexed" bug where loading from conn (the live DB) caused the
+        # rebuild to skip almost everything and produce a near-empty database.
         mtime_cache: dict[str, float] = {}
         if not force:
             try:
-                rows = conn.execute(
+                rows = _wconn.execute(
                     "SELECT path, last_modified FROM scry__file"
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -1266,6 +1290,36 @@ def surface(
             ).fetchall()
         ]
 
+        # Doc-count regression guard (rebuild mode only).
+        #
+        # A rebuild that produces fewer docs than the predecessor almost always
+        # indicates a configuration error or the mtime-cache bug — not a
+        # legitimate reduction in the corpus.  Abort before the swap so the
+        # live DB is never replaced with a near-empty one.
+        #
+        # Skipped when force=True (the caller has explicitly asserted they
+        # understand the doc count will drop) or when the existing DB is empty
+        # or absent (a first-time build has no predecessor to compare against).
+        if rebuild and not force:
+            try:
+                _old_count: int = conn.execute(
+                    "SELECT COUNT(*) FROM scry__doc"
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                _old_count = 0
+            try:
+                _new_count: int = _wconn.execute(
+                    "SELECT COUNT(*) FROM scry__doc"
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                _new_count = 0
+            if _old_count > 0 and _new_count < _old_count:
+                raise RebuildAbortedError(
+                    f"rebuild aborted: new DB has {_new_count} docs "
+                    f"but existing DB has {_old_count}; "
+                    f"pass --force to override"
+                )
+
         _rebuild_ok = True
         return {
             "scope": path,
@@ -1305,6 +1359,23 @@ def surface(
                     except OSError:
                         pass
             if _rebuild_ok and _new_db_path.exists():
+                # Preserve old DB as a dated copy before the atomic swap so
+                # it can be recovered if the new DB proves problematic.
+                # Only when the old DB actually exists (first-time builds
+                # have nothing to preserve).
+                if _db_path.exists():
+                    _ts = datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H-%M-%SZ"
+                    )
+                    _backup_path = (
+                        _db_path.parent
+                        / f"{_db_path.name}.rebuild-swap-{_ts}"
+                    )
+                    try:
+                        shutil.copy2(str(_db_path), str(_backup_path))
+                    except OSError:
+                        pass  # Backup failure must not prevent the swap.
+
                 # Atomic swap: project.db.new → project.db.
                 os.replace(str(_new_db_path), str(_db_path))
                 # Signal the MCP server that the DB was replaced.

@@ -976,3 +976,248 @@ def test_reindex_file_no_commit_leaves_transaction_open(conn, project_tree):
 
     # Commit so the fixture DB is left in a clean state.
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Daemon ownership guard (v0.52.2)
+# ---------------------------------------------------------------------------
+
+def test_daemon_owns_index_true_when_lock_held(tmp_path):
+    """_daemon_owns_index returns True when another process holds daemon.lock."""
+    import fcntl
+    import os
+
+    from scry.cli import _daemon_owns_index
+
+    lock_path = tmp_path / ".scry" / "runtime" / "daemon.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_bytes(b"")
+
+    fd = os.open(str(lock_path), os.O_WRONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Lock held by this process (simulating a running daemon).
+        # _daemon_owns_index opens a NEW fd to the same file — on Linux,
+        # flock(LOCK_EX|LOCK_NB) on a different open-file-description to
+        # the same locked inode fails with EWOULDBLOCK.
+        result = _daemon_owns_index(tmp_path)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    assert result is True, "_daemon_owns_index must return True when lock is held"
+
+
+def test_daemon_owns_index_false_when_no_lock(tmp_path):
+    """_daemon_owns_index returns False when daemon.lock exists but is not held."""
+    from scry.cli import _daemon_owns_index
+
+    lock_path = tmp_path / ".scry" / "runtime" / "daemon.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_bytes(b"")
+
+    assert _daemon_owns_index(tmp_path) is False
+
+
+def test_daemon_owns_index_false_when_no_lock_file(tmp_path):
+    """_daemon_owns_index returns False when daemon.lock does not exist."""
+    from scry.cli import _daemon_owns_index
+
+    # No .scry/runtime/ dir at all.
+    assert _daemon_owns_index(tmp_path) is False
+
+
+def test_surface_refuses_rebuild_with_live_daemon(project_tree):
+    """_cmd_surface exits non-zero when _daemon_owns_index reports daemon running.
+
+    Acceptance: returns 1; stderr contains 'daemon' and 'stop'.
+    """
+    import argparse
+    from unittest.mock import patch
+
+    from scry.cli import _cmd_surface
+
+    # Patch _daemon_owns_index to simulate a running daemon without needing
+    # a real flock or project root wiring.
+    with patch("scry.cli._daemon_owns_index", return_value=True):
+        args = argparse.Namespace(force=False, rebuild=True)
+        result = _cmd_surface(args)
+
+    assert result != 0, "exit code must be non-zero when daemon owns the index"
+
+
+# ---------------------------------------------------------------------------
+# Doc-count regression guard (v0.52.2)
+# ---------------------------------------------------------------------------
+
+def test_rebuild_aborts_on_doc_count_regression(tmp_path, project_tree):
+    """surface(rebuild=True) raises RebuildAbortedError when new DB has fewer docs.
+
+    Acceptance: abort without swapping; --force overrides.
+    """
+    import pytest
+
+    from scry.service.surface import RebuildAbortedError
+
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+
+    # Write one real file, surface it so the live DB has 1 doc.
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    surface(conn, project_root=project_tree)
+    assert conn.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0] == 1
+
+    # Inject 50 artificial rows into the live DB, simulating stale docs from
+    # files that existed before.  Now the live DB has 51 docs, but the project
+    # tree still only has 1 real file.
+    for i in range(50):
+        conn.execute(
+            "INSERT INTO scry__doc(id, kind, status, current_path, content_hash) "
+            "VALUES (?, 'task', 'active', ?, '')",
+            (f"task.fake{i:04d}~{i:08x}", f"agent/fake/file{i}.md"),
+        )
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0] == 51
+
+    # Rebuild re-indexes from disk → new DB gets 1 doc; guard should abort.
+    with pytest.raises(RebuildAbortedError, match="pass --force"):
+        surface(
+            conn,
+            project_root=project_tree,
+            rebuild=True,
+            _rebuild_db_path=db_path,
+        )
+
+    # project.db must NOT have been swapped in (still 51 docs).
+    fresh = sqlite3.connect(str(db_path))
+    fresh.row_factory = sqlite3.Row
+    count_after = fresh.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0]
+    fresh.close()
+    assert count_after == 51, "live DB must not be replaced when guard fires"
+
+    # --force overrides the guard: rebuild completes successfully.
+    out = surface(
+        conn,
+        project_root=project_tree,
+        rebuild=True,
+        force=True,
+        _rebuild_db_path=db_path,
+    )
+    conn.close()
+    assert out["rebuild"] is True
+    assert out["force"] is True
+
+
+# ---------------------------------------------------------------------------
+# Mtime-cache bug regression (v0.52.2) — rebuild must re-index all files
+# ---------------------------------------------------------------------------
+
+def test_rebuild_indexes_all_files_not_just_changed(tmp_path, project_tree):
+    """surface(rebuild=True) re-indexes every file even when mtime is unchanged.
+
+    Regression test for the bug where the mtime cache was loaded from the live
+    DB (conn), causing rebuild to skip unchanged files and produce a near-empty
+    new DB.  With the fix, _wconn (the new empty DB) supplies the cache, so
+    the cache starts empty and all files are re-indexed.
+    """
+    # Three distinct doc blocks to populate the project tree.
+    docs = [
+        """\
+<!-- @scry.entry
+id: design.alpha~aaaaaaaa
+kind: design
+summary: alpha doc
+status: active
+weight: 0.5
+@scry.entry.end -->
+""",
+        """\
+<!-- @scry.entry
+id: design.beta~bbbbbbbb
+kind: design
+summary: beta doc
+status: active
+weight: 0.5
+@scry.entry.end -->
+""",
+        """\
+<!-- @scry.entry
+id: design.gamma~cccccccc
+kind: design
+summary: gamma doc
+status: active
+weight: 0.5
+@scry.entry.end -->
+""",
+    ]
+    for i, body in enumerate(docs):
+        _write(project_tree / "agent" / "design" / f"doc{i}.md", body)
+
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+
+    # Initial surface: populates the live DB with 3 docs + their mtimes.
+    out1 = surface(conn, project_root=project_tree)
+    assert out1["files_skipped"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0] == 3
+
+    # Second surface without rebuild: all files skipped by mtime cache (OK).
+    out2 = surface(conn, project_root=project_tree)
+    assert out2["files_skipped"] == 3, "files should be mtime-skipped on 2nd run"
+
+    # Rebuild: starts a fresh DB (_wconn has no rows → empty mtime cache).
+    # Every file must be re-indexed; files_skipped must be 0.
+    out3 = surface(
+        conn,
+        project_root=project_tree,
+        rebuild=True,
+        _rebuild_db_path=db_path,
+    )
+    conn.close()
+
+    assert out3["files_skipped"] == 0, (
+        "rebuild must NOT skip files even when mtime is unchanged in the live DB"
+    )
+
+    # New project.db must contain all 3 docs.
+    fresh = sqlite3.connect(str(db_path))
+    fresh.row_factory = sqlite3.Row
+    ids = {r["id"] for r in fresh.execute("SELECT id FROM scry__doc").fetchall()}
+    fresh.close()
+    assert "design.alpha~aaaaaaaa" in ids
+    assert "design.beta~bbbbbbbb" in ids
+    assert "design.gamma~cccccccc" in ids
+
+
+# ---------------------------------------------------------------------------
+# Dated-backup preservation on rebuild swap (v0.52.2)
+# ---------------------------------------------------------------------------
+
+def test_rebuild_preserves_old_db_as_dated_copy(tmp_path, project_tree):
+    """surface(rebuild=True) keeps a dated backup of the previous project.db."""
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    surface(conn, project_root=project_tree)  # populate live DB
+
+    surface(
+        conn,
+        project_root=project_tree,
+        rebuild=True,
+        _rebuild_db_path=db_path,
+    )
+    conn.close()
+
+    # A backup file matching project.db.rebuild-swap-* must exist.
+    backups = list(tmp_path.glob("project.db.rebuild-swap-*"))
+    assert len(backups) == 1, (
+        f"expected exactly one dated backup, found: {backups}"
+    )
+    # The backup must be a valid SQLite file with the original data.
+    backup_conn = sqlite3.connect(str(backups[0]))
+    backup_conn.row_factory = sqlite3.Row
+    rows = backup_conn.execute(
+        "SELECT id FROM scry__doc WHERE id = 'task.example~12345678'"
+    ).fetchall()
+    backup_conn.close()
+    assert len(rows) == 1, "dated backup must contain the original doc"

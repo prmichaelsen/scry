@@ -196,12 +196,67 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _daemon_owns_index(root: Path) -> bool:
+    """Return True if a scry daemon holds the exclusive lock on daemon.lock.
+
+    Uses fcntl.flock(LOCK_EX|LOCK_NB) to test lock ownership without
+    disturbing the running daemon.  Returns False on any OS error so
+    the guard degrades safely when the lock file is unreadable.
+
+    Thread safety: opens a fresh file descriptor; does not interfere with
+    any existing flock held by the current process via a different fd.
+    """
+    import fcntl as _fcntl
+    import os as _os
+
+    from scry.daemon.client import get_daemon_lock_path
+
+    lock_path = get_daemon_lock_path(root)
+    if not lock_path.exists():
+        return False
+    try:
+        fd = _os.open(str(lock_path), _os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        # Acquired the lock → no daemon running (immediately release).
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+        return False
+    except (IOError, OSError):
+        # Lock is held by another process → daemon is running.
+        return True
+    finally:
+        try:
+            _os.close(fd)
+        except OSError:
+            pass
+
+
 def _cmd_surface(args: argparse.Namespace) -> int:
     from scry.config import get_db, get_project_root
     from scry.service.migration import run_migrations
-    from scry.service.surface import surface
+    from scry.service.surface import RebuildAbortedError, surface
 
     root = get_project_root()
+
+    # Daemon ownership guard: refuse to write the index while a daemon owns
+    # it.  Running `scry surface` alongside a live daemon is unsafe:
+    #   - Non-rebuild mode: two writers contend on the same WAL.
+    #   - Rebuild mode: the CLI swaps in a new DB; the daemon keeps writing
+    #     to the old (now-unlinked) inode, and the new DB is served to all
+    #     readers — including the daemon's own clients — immediately.
+    # Use the daemon to surface instead, or stop it first with
+    # `scry daemon stop`.
+    if _daemon_owns_index(root):
+        print(
+            "scry surface: daemon is running and owns the index.\n"
+            "Use the daemon to surface (it indexes continuously) or stop\n"
+            "it first with `scry daemon stop`, then re-run surface.",
+            file=sys.stderr,
+        )
+        return 1
+
     conn = get_db()
     try:
         run_migrations(conn=conn)
@@ -211,6 +266,9 @@ def _cmd_surface(args: argparse.Namespace) -> int:
             force=args.force,
             rebuild=args.rebuild,
         )
+    except RebuildAbortedError as exc:
+        print(f"scry surface: {exc}", file=sys.stderr)
+        return 1
     finally:
         conn.close()
     print(json.dumps(result, indent=2, default=str))
