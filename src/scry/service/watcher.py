@@ -102,8 +102,12 @@ from typing import Any, Optional
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from scry.service._inotify_observer import AVAILABLE as _INOTIFY_AVAILABLE
+from scry.service._inotify_observer import SingleFdInotifyObserver
+
 # ---------------------------------------------------------------------------
 # Cascade-prevention monkeypatch (v0.36.0) — watchdog ≥7.0 only.
+# Only needed when using watchdog's Observer (non-Linux fallback).
 #
 # watchdog ≥7.0 calls InotifyWatchGroup.on_queue_overflow() for EVERY watched
 # path when the kernel inotify queue overflows.  Each call runs
@@ -153,6 +157,22 @@ from scry.config import (
     get_watch_track_tree_dirs,
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
+
+
+def _make_inotify_observer() -> "Observer | SingleFdInotifyObserver":
+    """Return the best available observer for this platform.
+
+    On Linux: ``SingleFdInotifyObserver`` — single fd, single reader thread.
+    One thread replaces the ~530 watchdog InotifyEmitter threads that each
+    ``Observer.schedule()`` call created, eliminating the CPU overhead from
+    thread context-switching.
+
+    Non-Linux (macOS, Windows): fall back to watchdog's ``Observer``.
+    """
+    if _INOTIFY_AVAILABLE:
+        return SingleFdInotifyObserver()
+    return Observer()
+
 
 # Diagnostic threshold: log a warning when the pending-event queue exceeds
 # this many items.  Used for monitoring only; does NOT trigger a rescan.
@@ -706,8 +726,13 @@ class ScryWatcher:
         )
         self._writer_thread.start()
 
-        self._observer = Observer()
+        self._observer = _make_inotify_observer()
         self._observer.daemon = True
+        # Wire overflow callback so IN_Q_OVERFLOW events trigger recovery rescan.
+        # SingleFdInotifyObserver exposes this directly; watchdog.Observer does not
+        # (overflow arrives via _Handler.on_error / on_events_lost instead).
+        if isinstance(self._observer, SingleFdInotifyObserver):
+            self._observer.overflow_callback = self._on_overflow
         self._schedule_watches(_Handler(self))
         try:
             self._observer.start()
@@ -1255,9 +1280,11 @@ class ScryWatcher:
                 self._writer_thread.start()
             self.cold_scan()
             if self._observer is None:
-                self._observer = Observer()
-                self._observer.schedule(_Handler(self), str(self.project_root), recursive=True)
+                self._observer = _make_inotify_observer()
                 self._observer.daemon = True
+                if isinstance(self._observer, SingleFdInotifyObserver):
+                    self._observer.overflow_callback = self._on_overflow
+                self._observer.schedule(_Handler(self), str(self.project_root), recursive=True)
                 self._observer.start()
             self._setup_existing_symlink_observers()  # uses _symlink_watches
             return True
