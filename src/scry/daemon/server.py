@@ -556,7 +556,7 @@ class DaemonServer:
         writer that closes cleanly after the scan finishes.
         """
         from scry.service.surface import surface
-        from scry.db import get_db
+        from scry.config import get_db
         conn = None
         try:
             conn = get_db(self._db_path)
