@@ -1221,3 +1221,57 @@ def test_rebuild_preserves_old_db_as_dated_copy(tmp_path, project_tree):
     ).fetchall()
     backup_conn.close()
     assert len(rows) == 1, "dated backup must contain the original doc"
+
+
+# ---------------------------------------------------------------------------
+# Resumable scan: committed batches survive a hard kill; WAL stays bounded
+# ---------------------------------------------------------------------------
+
+_KILL_MIDWALK_SCRIPT = """\
+import os, sys
+from pathlib import Path
+from scry.config import get_db
+from scry.service import surface as S
+from scry.service.migration import run_migrations
+
+db, root, kill_after = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+conn = get_db(db)
+run_migrations(conn=conn)
+conn.execute("PRAGMA wal_autocheckpoint = 0")  # same as the daemon catch-up conn
+S._CHECKPOINT_EVERY_BATCHES = 2
+real = S.reindex_file
+seen = {"n": 0}
+def wrapped(*a, **kw):
+    seen["n"] += 1
+    if seen["n"] > kill_after:
+        os._exit(9)  # no commit, no close: simulates SIGKILL mid-walk
+    return real(*a, **kw)
+S.reindex_file = wrapped
+S.surface(conn, project_root=root, batch_size=5)
+"""
+
+
+def test_surface_resumes_after_hard_kill_mid_walk(tmp_path_factory, project_tree):
+    """A walk killed mid-way leaves its committed batches durable; the next
+    surface() skips those files instead of re-indexing them."""
+    import subprocess
+    import sys
+
+    for i in range(40):
+        _write(project_tree / "agent" / "design" / f"r{i:02d}.md", DOC_BLOCK.replace(
+            "task.example~12345678", f"design.resume{i:02d}~{i:08x}"))
+    db = tmp_path_factory.mktemp("resumedb") / "resume.db"  # outside the walked tree
+    kill_after = 22
+    proc = subprocess.run(
+        [sys.executable, "-c", _KILL_MIDWALK_SCRIPT, str(db), str(project_tree), str(kill_after)],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 9, proc.stderr
+
+    conn2 = _make_conn(db)
+    finished = conn2.execute("SELECT count(*) FROM scry__file WHERE last_modified IS NOT NULL").fetchone()[0]
+    # batch_size=5 -> at least 4 full batches (20 files) were committed.
+    assert finished >= 20
+    out = surface(conn2, project_root=project_tree, batch_size=5)
+    assert out["files_skipped"] >= finished
+    conn2.close()

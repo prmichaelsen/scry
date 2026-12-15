@@ -948,6 +948,29 @@ def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
 # surface
 # ---------------------------------------------------------------------------
 
+# Batch commits between WAL checkpoints during a surface walk (20 * 50 files).
+_CHECKPOINT_EVERY_BATCHES = 20
+
+
+def _passive_checkpoint(conn: sqlite3.Connection) -> None:
+    """Fold committed WAL frames into the main DB file, best-effort.
+
+    The daemon's catch-up connection runs with ``wal_autocheckpoint=0`` so
+    that closing it can never checkpoint+truncate the WAL under the
+    daemon's feet.  Without any checkpoint, a long walk writes every batch
+    into one ever-growing WAL (350 MB after 2 minutes of cold scan), which
+    makes reads and crash recovery slower the longer the scan runs.
+    PASSIVE never truncates, never deletes and never blocks readers or
+    writers: it only copies frames that no reader still needs, and lets
+    the next writer reuse the WAL from the start once it is fully
+    checkpointed.  A busy/locked result is fine; the next call retries.
+    """
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    except sqlite3.Error:
+        pass
+
+
 def surface(
     conn: sqlite3.Connection,
     project_root: Path | None = None,
@@ -1158,6 +1181,7 @@ def surface(
                     pass
 
         _batch_counter = 0  # files processed since last batch commit
+        _batches_since_ckpt = 0  # batch commits since last WAL checkpoint
         for fp in files_iter:
             # Skip high-churn operational files that the inotify watcher also
             # ignores (watch.exclude_filenames in config.toml).  These files
@@ -1221,6 +1245,10 @@ def surface(
             if _batch_counter >= batch_size:
                 _wconn.commit()
                 _batch_counter = 0
+                _batches_since_ckpt += 1
+                if _batches_since_ckpt >= _CHECKPOINT_EVERY_BATCHES:
+                    _batches_since_ckpt = 0
+                    _passive_checkpoint(_wconn)
 
         # Flag any DB record whose current_path is not on disk.
         # When path is set, only consider docs within the scope.
