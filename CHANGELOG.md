@@ -6,6 +6,28 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-15
+
+### Fixed
+
+- **inotify overflow cascade prevention (watchdog ≥7.0).** On watchdog 7.x,
+  `IN_Q_OVERFLOW` triggers `InotifyWatchGroup.on_queue_overflow()` on every
+  watched path, each of which calls `_add_all_callbacks()` to re-register
+  watches on all subdirectories. With 25+ watched paths the re-registration
+  itself generates thousands of inotify events that immediately refill the
+  kernel queue, creating an infinite overflow→reconcile→overflow loop that
+  starves the event-delivery thread and prevents the write queue from
+  receiving any new events. scry-mcp now replaces `on_queue_overflow()` with
+  a no-op at module import time, stopping the cascade. The monkeypatch is
+  guarded with `try/except (ImportError, AttributeError)` and skips silently
+  on watchdog < 7.0, Windows, and macOS.
+
+- **`_Handler.on_events_lost()` (watchdog ≥7.0).** watchdog 7.x dispatches
+  `EventsLostEvent` to registered handlers after each overflow. Added
+  `on_events_lost()` to `_Handler` so the recovery path (`_on_overflow()`)
+  fires correctly even when `on_error()` is not called (depends on watchdog
+  version and emitter type).
+
 ## [0.35.0] - 2026-12-15
 
 ### Fixed

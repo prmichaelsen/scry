@@ -48,6 +48,22 @@ Serial-writer architecture (v0.30.0):
   also be triggered directly by callers (e.g. the health-monitor probe).
   Overflow counts and rescan completions are logged to stderr so daemon-level
   log scrapers can observe them.
+
+  Cascade prevention (v0.36.0):
+  watchdog ≥7.0 handles IN_Q_OVERFLOW by calling ``on_queue_overflow()`` on
+  every ``InotifyWatchGroup`` registered with the shared inotify fd.  Each
+  call invokes ``_add_all_callbacks(path)`` which re-registers inotify watches
+  on every subdirectory below that path.  With 25+ watched paths on a large
+  project, the re-registration generates many inotify events that immediately
+  overflow the queue again, creating an infinite cascade: overflow →
+  re-register → overflow → re-register.  Normal events never drain.
+
+  The fix: at module load time, replace ``InotifyWatchGroup.on_queue_overflow``
+  with a no-op.  Recovery is still handled by ``_on_overflow()`` triggered via
+  ``_Handler.on_events_lost()`` (also new in v0.36.0), which watchdog 7.x
+  calls after each overflow.  The monkeypatch is guarded with
+  ``try/except (ImportError, AttributeError)`` and silently skips on watchdog
+  versions that do not have this class (< 7.0, non-Linux).
 """
 from __future__ import annotations
 
@@ -62,6 +78,42 @@ from typing import Any, Optional
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+
+# ---------------------------------------------------------------------------
+# Cascade-prevention monkeypatch (v0.36.0) — watchdog ≥7.0 only.
+#
+# watchdog ≥7.0 calls InotifyWatchGroup.on_queue_overflow() for EVERY watched
+# path when the kernel inotify queue overflows.  Each call runs
+# _add_all_callbacks() to re-register watches on all subdirectories.  With 25+
+# watched paths the re-registration generates thousands of inotify events that
+# immediately refill the queue, creating a perpetual overflow→reconcile loop
+# that starves the event-delivery thread and prevents the write queue from
+# receiving any new events.
+#
+# Replacing on_queue_overflow() with a no-op stops the cascade.  Recovery is
+# handled by _Handler.on_events_lost() (called by watchdog 7.x after each
+# overflow) which routes to ScryWatcher._on_overflow() for a coalesced rescan.
+#
+# Guard: ImportError or AttributeError means this watchdog version does not
+# have InotifyWatchGroup (< 7.0, Windows, macOS) — leave unchanged.
+# ---------------------------------------------------------------------------
+_WATCHDOG_OVERFLOW_PATCHED: bool = False
+try:
+    from watchdog.observers.inotify import (  # type: ignore[import]
+        InotifyWatchGroup as _InotifyWatchGroup,
+    )
+
+    def _scry_noop_on_queue_overflow(self: Any) -> None:  # type: ignore[misc]
+        """No-op replacement for InotifyWatchGroup.on_queue_overflow().
+
+        Prevents the reconcile cascade on overflow.  Recovery is handled
+        by scry's _Handler.on_events_lost() / ScryWatcher._on_overflow().
+        """
+
+    _InotifyWatchGroup.on_queue_overflow = _scry_noop_on_queue_overflow  # type: ignore[method-assign]
+    _WATCHDOG_OVERFLOW_PATCHED = True
+except (ImportError, AttributeError):
+    pass  # watchdog version without InotifyWatchGroup — no patch needed
 
 from scry.config import (
     DEBOUNCE_MS,
@@ -263,6 +315,17 @@ class _Handler(FileSystemEventHandler):
         Triggers the overflow-recovery path: a coalesced rescan is scheduled
         after a backoff period to catch up on events the kernel dropped.
         Multiple calls are debounced — only one rescan is queued.
+        """
+        self.watcher._on_overflow()
+
+    def on_events_lost(self, event) -> None:  # type: ignore[override]
+        """Called by watchdog ≥7.0 after the inotify queue overflows.
+
+        watchdog 7.x dispatches an EventsLostEvent after all on_queue_overflow()
+        callbacks finish, then calls on_events_lost() on registered handlers.
+        With the cascade-prevention monkeypatch active, on_queue_overflow() is
+        a no-op, so the EventsLostEvent is the first (and only) signal that
+        overflow occurred.  Trigger the same recovery path as on_error().
         """
         self.watcher._on_overflow()
 
