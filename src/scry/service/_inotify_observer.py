@@ -193,7 +193,14 @@ class SingleFdInotifyObserver:
     """
 
     def __init__(self) -> None:
-        self._fd: int = -1
+        # Open the inotify fd immediately so schedule() can call
+        # inotify_add_watch() before start().  watchdog's Observer supports
+        # schedule()-before-start(); our implementation must too because
+        # ScryWatcher calls _schedule_watches() → schedule() before start().
+        if AVAILABLE:
+            self._fd: int = _inotify_init1(IN_CLOEXEC | IN_NONBLOCK)
+        else:
+            self._fd = -1
         # wd → (dir_path, handler, is_recursive_root, _IWatch)
         self._wd_info: dict[int, tuple[str, Any, bool, _IWatch]] = {}
         # path → wd (dedup: re-watch same path returns existing wd)
@@ -249,10 +256,12 @@ class SingleFdInotifyObserver:
                     pass  # already removed (IN_IGNORED) or stale
 
     def start(self) -> None:
-        """Open inotify fd and start reader thread."""
+        """Start the reader thread. inotify fd is already open from __init__."""
         if not AVAILABLE:
             raise RuntimeError("SingleFdInotifyObserver is Linux-only")
-        self._fd = _inotify_init1(IN_CLOEXEC | IN_NONBLOCK)
+        if self._fd < 0:
+            # Defensive: re-open fd if it was somehow closed before start().
+            self._fd = _inotify_init1(IN_CLOEXEC | IN_NONBLOCK)
         self._stopped = False
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
