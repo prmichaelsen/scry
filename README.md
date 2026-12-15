@@ -258,7 +258,7 @@ uv pip install -e ".[dev]"
 pytest
 ```
 
-159 tests cover the parser, SQL gateway, mint, surface, watcher
+348 tests cover the parser, SQL gateway, mint, surface, watcher
 plumbing, script discovery, relationship cycle detection, FR4.B `extras`
 indexing + JSON1 queryability, schema-migration backfill, and
 concurrent-connection retry behavior.
