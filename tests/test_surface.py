@@ -976,3 +976,155 @@ def test_reindex_file_no_commit_leaves_transaction_open(conn, project_tree):
 
     # Commit so the fixture DB is left in a clean state.
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Rebuild guard tests (2026-12-15 incident fixes)
+# ---------------------------------------------------------------------------
+
+def test_rebuild_ignores_live_db_mtime_cache(tmp_path, project_tree):
+    """surface(rebuild=True) must NOT skip files due to live-DB mtime cache.
+
+    Before the fix: rebuild loaded the mtime cache from the live conn (which
+    had all file mtimes recorded), so almost every file was skipped, leaving
+    the new DB nearly empty.  After the fix: rebuild always starts with an
+    empty mtime cache (files_skipped == 0 even after the live DB is populated).
+    """
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+
+    # First surface: populates live-DB mtime cache.
+    out1 = surface(conn, project_root=project_tree)
+    assert out1["files_skipped"] == 0
+
+    # Second run without rebuild: should skip unchanged files.
+    out2 = surface(conn, project_root=project_tree)
+    assert out2["files_skipped"] > 0, "mtime skip must work on a plain re-surface"
+
+    # Rebuild run: must NOT use the live DB's mtime cache.
+    out3 = surface(
+        conn,
+        project_root=project_tree,
+        rebuild=True,
+        _rebuild_db_path=db_path,
+    )
+    conn.close()
+
+    assert out3["rebuild"] is True
+    assert out3["files_skipped"] == 0, (
+        "rebuild must skip no files — using live-DB mtime cache on an empty "
+        "new DB would skip almost everything and produce a near-empty rebuilt DB"
+    )
+    # Doc must be present in the swapped-in DB.
+    fresh = sqlite3.connect(str(db_path))
+    fresh.row_factory = sqlite3.Row
+    rows = fresh.execute(
+        "SELECT id FROM scry__doc WHERE id = 'task.example~12345678'"
+    ).fetchall()
+    fresh.close()
+    assert len(rows) == 1, "rebuilt DB must contain the doc"
+
+
+def test_rebuild_daemon_guard_refuses_when_lock_held(tmp_path, project_tree):
+    """surface(rebuild=True) raises RuntimeError when daemon.lock is held."""
+    import fcntl
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+
+    # Simulate a live daemon by acquiring an exclusive flock on daemon.lock.
+    runtime_dir = project_tree / ".scry" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime_dir / "daemon.lock"
+    lock_path.write_text("99999")  # fake pid
+    lock_fd = None
+    try:
+        lock_fd = __import__("os").open(str(lock_path), __import__("os").O_RDWR)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with pytest.raises(RuntimeError, match="daemon is running"):
+            surface(
+                conn,
+                project_root=project_tree,
+                rebuild=True,
+                _rebuild_db_path=db_path,
+            )
+    finally:
+        conn.close()
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            __import__("os").close(lock_fd)
+
+    # Partial new DB should NOT exist after a guard-refused rebuild.
+    new_db = tmp_path / "project.db.new"
+    assert not new_db.exists(), "project.db.new must not be left after daemon guard abort"
+
+
+def test_rebuild_swap_guard_refuses_regression(tmp_path, project_tree):
+    """surface(rebuild=True) raises RuntimeError when new DB would have fewer docs."""
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+
+    # Populate live DB with two docs.
+    for i in range(2):
+        _write(
+            project_tree / "agent" / "tasks" / f"doc{i}.md",
+            f"""\
+<!-- @scry.entry
+id: task.guard{i}~0000000{i}
+kind: task
+summary: guard test {i}
+status: active
+weight: 0.5
+@scry.entry.end -->
+""",
+        )
+    surface(conn, project_root=project_tree)
+    old_count = conn.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0]
+    assert old_count >= 2
+
+    # Remove the docs from disk so rebuild produces fewer docs.
+    import shutil
+    for i in range(2):
+        (project_tree / "agent" / "tasks" / f"doc{i}.md").unlink()
+
+    with pytest.raises(RuntimeError, match="refusing swap"):
+        surface(
+            conn,
+            project_root=project_tree,
+            rebuild=True,
+            _rebuild_db_path=db_path,
+        )
+    conn.close()
+
+    # Live DB must be unchanged.
+    fresh = sqlite3.connect(str(db_path))
+    fresh.row_factory = sqlite3.Row
+    new_count = fresh.execute("SELECT COUNT(*) FROM scry__doc").fetchone()[0]
+    fresh.close()
+    assert new_count == old_count, "live DB must not be touched when swap guard fires"
+
+
+def test_rebuild_creates_dated_backup_before_swap(tmp_path, project_tree):
+    """surface(rebuild=True) copies the old DB to a dated .pre-rebuild-* file."""
+    import glob
+    db_path = tmp_path / "project.db"
+    conn = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    surface(conn, project_root=project_tree)  # populate live DB
+
+    surface(
+        conn,
+        project_root=project_tree,
+        rebuild=True,
+        _rebuild_db_path=db_path,
+    )
+    conn.close()
+
+    # Backup naming: <original-name>.pre-rebuild-<ISO-ts>
+    # e.g. project.db.pre-rebuild-2026-12-15T19-54-00Z
+    backups = list(tmp_path.glob("project.db.pre-rebuild-*"))
+    assert backups, (
+        "a dated backup (project.db.pre-rebuild-<ts>) must be created before swap"
+    )

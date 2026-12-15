@@ -1002,12 +1002,44 @@ def surface(
     # --- Rebuild mode setup ---
     # _wconn is the write target throughout; defaults to conn so the non-rebuild
     # path is completely unchanged. In rebuild mode _wconn is a fresh connection
-    # to project.db.new while conn is used only as a read source for the mtime
-    # cache (preserving Option A skip on the new DB).
+    # to project.db.new; conn is used only for the doc-count guard.
     _wconn: sqlite3.Connection = conn
     _new_db_path: Path | None = None
     _flag_path: Path | None = None
     _db_path: Path | None = None
+
+    if rebuild:
+        # Daemon ownership guard: refuse to swap the live index while a daemon
+        # process holds daemon.lock.  A one-shot rebuild that swaps in a fresh
+        # DB severs the daemon from its index and leaves it writing to an
+        # unlinked inode (the exact incident that produced a 6-doc live index).
+        import fcntl as _fcntl
+        from scry.daemon.client import get_daemon_lock_path as _get_lock_path
+        _lock_path = _get_lock_path(root)
+        if _lock_path.exists():
+            try:
+                _lfd = os.open(str(_lock_path), os.O_RDONLY)
+                try:
+                    _fcntl.flock(_lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    # Acquired → no live daemon; release and proceed.
+                    _fcntl.flock(_lfd, _fcntl.LOCK_UN)
+                except BlockingIOError:
+                    _pid_text = ""
+                    try:
+                        _pid_text = f" (pid {_lock_path.read_text().strip()})"
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"scry daemon is running{_pid_text} and owns the index. "
+                        "Stop the daemon first (`scry daemon stop`) or route "
+                        "this rebuild through the daemon (`scry surface`)."
+                    )
+                finally:
+                    os.close(_lfd)
+            except RuntimeError:
+                raise
+            except OSError:
+                pass  # lock file unreadable — proceed cautiously
 
     if rebuild:
         from scry.config import get_db_path as _get_db_path
@@ -1069,11 +1101,17 @@ def surface(
                 exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
             )
 
-        # Load mtime cache from conn (the live DB) so Option A mtime-skip is
-        # preserved. In rebuild mode conn is the live DB; in non-rebuild mode it
-        # is also the write target — the mtime source is always correct.
+        # Mtime cache: skip files whose mtime matches the last-indexed value.
+        # In rebuild mode the write target (_wconn) is a fresh empty DB, so
+        # loading the cache from conn (the live DB) would match every file and
+        # skip almost all of them — producing a near-empty rebuilt DB (the
+        # "6-doc rebuild" incident on 2026-12-15).  Rebuild always starts fresh,
+        # so the mtime skip is intentionally disabled: every file is re-parsed
+        # and the new DB ends up fully populated regardless of live-DB state.
+        # (force=True also disables mtime skip, via the existing `not force` check
+        # below; this change handles rebuild=True without force.)
         mtime_cache: dict[str, float] = {}
-        if not force:
+        if not force and not rebuild:
             try:
                 rows = conn.execute(
                     "SELECT path, last_modified FROM scry__file"
@@ -1305,6 +1343,47 @@ def surface(
                     except OSError:
                         pass
             if _rebuild_ok and _new_db_path.exists():
+                # Doc-count swap guard: refuse to replace the live DB with one
+                # that has fewer docs unless --force was given.  Catches the
+                # class of bugs where the new DB is underpopulated (mtime-skip
+                # on empty write-target, parser regression, etc.).
+                # _new_db_path is left in place on abort so it can be inspected.
+                if not force:
+                    _old_count: int = 0
+                    _new_count: int = 0
+                    try:
+                        _old_count = conn.execute(
+                            "SELECT COUNT(*) FROM scry__doc"
+                        ).fetchone()[0]
+                        _nc = sqlite3.connect(str(_new_db_path), timeout=5)
+                        _nc.row_factory = sqlite3.Row
+                        _new_count = _nc.execute(
+                            "SELECT COUNT(*) FROM scry__doc"
+                        ).fetchone()[0]
+                        _nc.close()
+                    except Exception:
+                        pass  # counts are best-effort; zero means guard passes
+                    if _old_count > 0 and _new_count < _old_count:
+                        raise RuntimeError(
+                            f"rebuild produced {_new_count} docs but live DB "
+                            f"has {_old_count}; refusing swap — the new index "
+                            "would be a regression.  Re-run with --force to "
+                            f"override.  New DB preserved at: {_new_db_path}"
+                        )
+
+                # Preserve the old DB as a dated copy before swapping so it
+                # can be recovered if needed (never unlink the live DB in-place).
+                # Naming: project.db.pre-rebuild-<ISO-ts> (no extra extension so
+                # the daemon and tools don't accidentally open the backup as a
+                # live DB).
+                import shutil as _shutil
+                _bak_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+                _bak_path = _db_path.parent / f"{_db_path.name}.pre-rebuild-{_bak_ts}"
+                try:
+                    _shutil.copy2(str(_db_path), str(_bak_path))
+                except OSError:
+                    pass  # Preservation is best-effort; proceed with swap.
+
                 # Atomic swap: project.db.new → project.db.
                 os.replace(str(_new_db_path), str(_db_path))
                 # Signal the MCP server that the DB was replaced.
