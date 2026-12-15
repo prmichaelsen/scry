@@ -23,6 +23,13 @@ The PyPI distribution is `scry-mcp` (the bare name `scry` was already taken
 on PyPI). The import name and the installed console command are both
 `scry`.
 
+> **Known issue in 0.44.0:** a running daemon can re-enter the
+> stale-SHM state and return `disk I/O error` to all readers; the
+> daemon may also hang at high CPU and stop responding to SIGTERM.
+> Workaround: back up `.scry/data/project.db`, kill the daemon
+> (`kill -9 <pid>` if needed), and restart — startup SHM cleanup
+> resets the state automatically. A fix is in progress.
+
 ## Quickstart
 
 ```bash

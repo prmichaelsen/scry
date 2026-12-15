@@ -8,6 +8,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.44.0] - 2026-12-15
 
+### Known Issue
+
+**Stale-SHM `disk I/O error` can recur inside a running 0.44.0 daemon.**
+Observed 2026-12-15: a running daemon that accumulated write pressure
+re-entered the stale-SHM state and returned `disk I/O error` to all
+readers. The daemon may also hang at high CPU and become unresponsive
+to SIGTERM. The 0.44.0 fix covers the startup path only; the
+in-process recurrence path is under investigation.
+
+**Workaround:** back up `.scry/data/project.db`, kill the daemon
+(`kill -9 <pid>` if SIGTERM is ignored), then restart. The startup
+SHM cleanup resets the stale SHM automatically on the next start. A
+follow-on release addressing the in-process path is in progress.
+
 ### Fixed
 
 - **Daemon startup SHM cleanup: stale WAL-index from SIGKILL recovery.**
