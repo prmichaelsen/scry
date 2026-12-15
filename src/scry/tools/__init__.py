@@ -12,6 +12,7 @@ from scry.tools.scry_script import scry_script
 from scry.tools.scry_grep import scry_grep
 from scry.tools.scry_db_health import scry_db_health
 from scry.tools.scry_repair_fts import scry_repair_fts
+from scry.tools.scry_expand_query import scry_expand_query
 
 _marker_mode: MarkerMode = "inline"
 
@@ -50,3 +51,4 @@ def register_tools(
         mcp.tool()(scry_grep)
     mcp.tool()(scry_db_health)
     mcp.tool()(scry_repair_fts)
+    mcp.tool()(scry_expand_query)
