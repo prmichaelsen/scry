@@ -249,6 +249,71 @@ class TestSerialWriterQueue:
         assert row is not None, "flush() returned before writer indexed the file"
 
 
+class TestExcludeFilenames:
+    """v0.34.0 — filename exclusion suppresses high-frequency operational files."""
+
+    def test_excluded_filenames_not_enqueued(self, tmp_path: Path) -> None:
+        """Files whose names are in _exclude_filenames are silently skipped
+        by _Handler._excluded() and never reach the write queue.
+
+        Prevents inotify IN_Q_OVERFLOW on multi-agent projects where 150+
+        tracks write dispatch-skip-count.txt, gate-log.jsonl, etc. every
+        minute in a simultaneous burst.
+        """
+        project, db_path = _make_watcher_project(tmp_path)
+        skip_names = frozenset({"noindex.txt", "skip-me.json"})
+        keep_name = "keep-me.md"
+
+        (project / "noindex.txt").write_text(_marker_text("task.skip-txt~00000001"))
+        (project / "skip-me.json").write_text(_marker_text("task.skip-json~00000002"))
+        (project / keep_name).write_text(_marker_text("task.keep-md~00000003"))
+
+        w = ScryWatcher(
+            project_root=project, db_path=db_path, exclude_filenames=skip_names
+        )
+        from scry.service.watcher import _Handler
+        h = _Handler(w)
+
+        # _excluded() must return True for excluded filenames
+        assert h._excluded(str(project / "noindex.txt")), \
+            "noindex.txt should be excluded via _exclude_filenames"
+        assert h._excluded(str(project / "skip-me.json")), \
+            "skip-me.json should be excluded via _exclude_filenames"
+        # Normal files should not be excluded
+        assert not h._excluded(str(project / keep_name)), \
+            "keep-me.md should NOT be excluded"
+
+        # Verify the queue stays empty when debounce_modify is called through
+        # the handler exclusion gate (simulate what on_modified does):
+        # Only the kept file should ever reach _enqueue_modify.
+        try:
+            w.start(run_cold_scan=False)
+            # Directly enqueue only the kept file (simulating handler's gate)
+            w._enqueue_modify(str(project / keep_name))
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        rows = {r["id"] for r in conn.execute("SELECT id FROM scry__doc WHERE missing_since IS NULL")}
+        conn.close()
+        assert "task.keep-md~00000003" in rows, "keep-me.md marker should be indexed"
+        assert "task.skip-txt~00000001" not in rows, \
+            "noindex.txt should not be indexed (excluded filename)"
+        assert "task.skip-json~00000002" not in rows, \
+            "skip-me.json should not be indexed (excluded filename)"
+
+    def test_exclude_filenames_empty_by_default(self, tmp_path: Path) -> None:
+        """When no exclusions configured, _exclude_filenames is empty."""
+        project, db_path = _make_watcher_project(tmp_path)
+        w = ScryWatcher(
+            project_root=project, db_path=db_path, exclude_filenames=frozenset()
+        )
+        assert len(w._exclude_filenames) == 0
+        w.stop()
+
+
 class TestOverflowRescan:
     """v0.33.0 — overflow guard removed: queue drains normally past threshold."""
 

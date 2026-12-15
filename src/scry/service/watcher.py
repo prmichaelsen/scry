@@ -23,6 +23,19 @@ Serial-writer architecture (v0.30.0):
   queue drains normally.  Kernel-level inotify queue overflow (IN_Q_OVERFLOW)
   is handled separately via ``_schedule_rescan()``, which may be called from
   an ``on_error`` handler in a future version.
+
+  Filename exclusion (v0.34.0):
+  High-frequency operational files that never carry @scry.entry markers (e.g.
+  dispatch-skip-count.txt, gate-log.jsonl) are excluded from the write queue
+  via ``ScryWatcher._exclude_filenames``.  Loaded from config.toml
+  ``[watch] exclude_filenames``.  On multi-agent projects with 150+ active
+  tracks, the dispatch cycle writes these files simultaneously every minute,
+  flooding the kernel inotify event queue (default 16 384 events) and causing
+  IN_Q_OVERFLOW.  watchdog responds to IN_Q_OVERFLOW by reconciling all 25+
+  watched paths — but the reconciliation itself takes longer than the queue
+  refills, creating a perpetual overflow feedback loop that eventually stops
+  all event delivery.  Filtering the high-frequency filenames keeps the queue
+  comfortably below the overflow threshold.
 """
 from __future__ import annotations
 
@@ -46,6 +59,7 @@ from scry.config import (
     get_index_heartbeat_path,
     get_lock_path,
     get_project_root,
+    get_watch_exclude_filenames,
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
 
@@ -168,7 +182,16 @@ class _Handler(FileSystemEventHandler):
             rel = Path(path).relative_to(self.watcher.project_root)
         except ValueError:
             return True  # outside project root — exclude
-        return any(p in EXCLUDED_DIRS or p.startswith(".") for p in rel.parts)
+        # Exclude by directory component name or leading-dot prefix.
+        if any(p in EXCLUDED_DIRS or p.startswith(".") for p in rel.parts):
+            return True
+        # Exclude by filename — high-frequency operational files configured
+        # via [watch] exclude_filenames in config.toml.  These never carry
+        # @scry.entry markers so skipping them has no recall cost and
+        # prevents inotify IN_Q_OVERFLOW floods on busy multi-agent projects.
+        if self.watcher._exclude_filenames and rel.name in self.watcher._exclude_filenames:
+            return True
+        return False
 
     def on_modified(self, event: FileSystemEvent) -> None:
         if event.is_directory or self._excluded(event.src_path):
@@ -223,9 +246,19 @@ class ScryWatcher:
         project_root: Optional[Path] = None,
         db_path: Optional[Path] = None,
         debounce_ms: int = DEBOUNCE_MS,
+        exclude_filenames: Optional[frozenset] = None,
     ) -> None:
         self.project_root = project_root or get_project_root()
         self.db_path = db_path or get_db_path()
+        # Filenames to silently ignore in file-system events.  Loaded from
+        # config.toml [watch] exclude_filenames.  Prevents high-frequency
+        # operational files (dispatch-skip-count.txt, gate-log.jsonl, …)
+        # from flooding the kernel inotify queue and triggering IN_Q_OVERFLOW
+        # on projects with many active tracks.  None → load from config.
+        if exclude_filenames is None:
+            self._exclude_filenames: frozenset = get_watch_exclude_filenames(self.project_root)
+        else:
+            self._exclude_filenames = frozenset(exclude_filenames)
         self.lock = LockFile(get_lock_path(self.project_root))
         self.is_primary = False
         self._observer: Optional[Observer] = None

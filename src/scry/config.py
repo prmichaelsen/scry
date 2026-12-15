@@ -225,6 +225,42 @@ def get_link_fix_config(project_root: Path | None = None) -> LinkFixConfig:
     )
 
 
+# ---------------------------------------------------------------------------
+# Watch config
+# ---------------------------------------------------------------------------
+
+
+def get_watch_exclude_filenames(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] exclude_filenames list from config.toml.
+
+    Returns a frozenset of bare filenames (no path components) that the
+    file-system watcher should silently ignore.  Used to suppress
+    high-frequency operational files that never carry @scry.entry markers
+    (e.g. dispatch-skip-count.txt, gate-log.jsonl) and would otherwise
+    flood the kernel inotify event queue, causing IN_Q_OVERFLOW on
+    projects with many active tracks.
+
+    Example config.toml entry::
+
+        [watch]
+        exclude_filenames = [
+            "dispatch-skip-count.txt",
+            "gate-log.jsonl",
+            "turn-budget.json",
+            "status.yaml",
+        ]
+
+    Returns an empty frozenset when the section is absent (safe default:
+    no extra exclusions beyond EXCLUDED_DIRS).
+    """
+    data = _load_config_toml(project_root)
+    watch = data.get("watch", {})
+    names = watch.get("exclude_filenames", [])
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(str(n) for n in names if isinstance(n, str))
+
+
 def _write_link_fix_config_error(
     conn: "sqlite3.Connection",
     message: str,
