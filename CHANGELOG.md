@@ -6,6 +6,22 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.5] - 2026-12-15
+
+### Fixed
+
+- **Files over 4 MiB are no longer parsed for markers.**  `reindex_file()`
+  read and parsed every file in full on each write event.  An append-only
+  log under a watched path (on the reflection project,
+  `agent/runtime/events/<date>.jsonl`, 320+ MB and written many times a
+  second) was re-read and re-parsed on every debounced event, keeping the
+  writer thread at about 90-100% CPU even with nothing else to index.
+  `reindex_file()` now returns an empty result for files larger than
+  `MAX_INDEXABLE_FILE_BYTES` (4 MiB, `scry.config`).  Marker files are
+  hand-written documents; no real one approaches that size.  Docs already
+  indexed from a file that later grows past the limit are left as they
+  are.
+
 ## [0.52.4] - 2026-12-15
 
 ### Fixed

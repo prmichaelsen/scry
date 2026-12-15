@@ -11,6 +11,12 @@ from typing import Literal
 EXCLUDED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "dist"})
 DEBOUNCE_MS = 150
 BINARY_SNIFF_BYTES = 512
+# Files larger than this are not parsed for markers (v0.52.5).  A marker
+# file is a hand-written document; a multi-megabyte file is a log or data
+# dump that cannot be one.  Without a cap, an append-only log under a
+# watched path (hundreds of MB of .jsonl) is re-read and re-parsed in full
+# on every write event, which pins the writer thread at ~100% CPU.
+MAX_INDEXABLE_FILE_BYTES = 4 * 1024 * 1024
 
 
 def get_project_root(start: Path | None = None) -> Path:

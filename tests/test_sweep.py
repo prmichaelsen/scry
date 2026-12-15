@@ -131,3 +131,17 @@ def test_periodic_callback_enqueues_sweep_and_indexes_uncovered_path(tmp_path: P
         assert "task.b1~12345671" in got
     finally:
         w.stop()
+
+
+def test_reindex_skips_oversize_file(conn, project_tree, monkeypatch):
+    """A file above MAX_INDEXABLE_FILE_BYTES is not read or parsed."""
+    from scry.service import surface as surface_mod
+
+    monkeypatch.setattr(surface_mod, "MAX_INDEXABLE_FILE_BYTES", 150)
+    big = project_tree / "agent" / "big.md"
+    _w(big, _doc("c1") + "x" * 400)
+    small = project_tree / "agent" / "small.md"
+    _w(small, _doc("c2"))
+    assert surface_mod.reindex_file(conn, big, project_tree).docs == []
+    assert len(surface_mod.reindex_file(conn, small, project_tree).docs) == 1
+    assert _ids(conn) == {"task.c2~12345672"}
