@@ -250,15 +250,17 @@ class TestSerialWriterQueue:
 
 
 class TestOverflowRescan:
-    """v0.30.0 — overflow guard: when queue exceeds threshold, rescan is scheduled."""
+    """v0.33.0 — overflow guard removed: queue drains normally past threshold."""
 
-    def test_overflow_schedules_rescan(self, tmp_path: Path) -> None:
-        """_enqueue_modify calls _schedule_rescan when queue size >= threshold.
+    def test_overflow_does_not_schedule_rescan(self, tmp_path: Path) -> None:
+        """_enqueue_modify does NOT trigger a rescan when queue size >= threshold.
 
-        We test the overflow logic in isolation: create a watcher, start only the
-        writer thread (via start()), then pause it with a threading.Event so the
-        queue doesn't drain while we fill it.  After filling past the threshold,
-        assert that _rescan_pending was set.
+        v0.33.0 removed the overflow-to-rescan shortcut that caused a
+        perpetual-stall: the 15-min rescan blocked the writer thread, events
+        accumulated during the rescan, and the queue immediately overflowed
+        again on completion.  Verify that:
+          1. _rescan_pending stays False even when queue exceeds OVERFLOW_QUEUE_THRESHOLD
+          2. All events are enqueued into the queue (nothing dropped)
         """
         import threading as _threading
         project, db_path = _make_watcher_project(tmp_path)
@@ -273,7 +275,6 @@ class TestOverflowRescan:
         # Inject a pause gate into the writer loop by replacing the queue with
         # one that blocks gets until we release the gate.
         gate = _threading.Event()
-        orig_queue = w._write_queue
 
         import queue as _queue
 
@@ -290,12 +291,18 @@ class TestOverflowRescan:
 
             # Fill the queue past the overflow threshold.
             # The writer thread is blocked on gate.wait(), so the queue grows.
-            for i in range(OVERFLOW_QUEUE_THRESHOLD + 1):
+            enqueue_count = OVERFLOW_QUEUE_THRESHOLD + 1
+            for i in range(enqueue_count):
                 w._enqueue_modify(str(docs_dir / f"d{i}.md"))
 
-            assert w._rescan_pending, (
-                "_rescan_pending should be True after enqueuing past "
-                f"OVERFLOW_QUEUE_THRESHOLD={OVERFLOW_QUEUE_THRESHOLD}"
+            assert not w._rescan_pending, (
+                "_rescan_pending should stay False after enqueuing past "
+                f"OVERFLOW_QUEUE_THRESHOLD={OVERFLOW_QUEUE_THRESHOLD} — "
+                "overflow-to-rescan shortcut was removed in v0.33.0"
+            )
+            assert w._write_queue.qsize() == enqueue_count, (
+                f"Expected all {enqueue_count} events in queue, "
+                f"got {w._write_queue.qsize()} — events should not be dropped"
             )
         finally:
             # Release the gate so the writer thread can exit cleanly.

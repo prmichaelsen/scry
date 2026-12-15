@@ -13,10 +13,16 @@ Serial-writer architecture (v0.30.0):
   opening its own ``get_db()`` connection.  Under load some writes timed out
   (``OperationalError: database is locked``) and were silently dropped.
 
-  Overflow guard: if the queue grows beyond ``OVERFLOW_QUEUE_THRESHOLD``
-  events, all further events are coalesced into a single full ``surface()``
-  rescan.  This handles both OS inotify-queue overflow (``IN_Q_OVERFLOW``)
-  and bulk edits faster than the writer thread can drain.
+  Overflow guard (v0.33.0 revised):
+  The write queue is intentionally unbounded.  The writer thread drains
+  individual events faster than they arrive under normal multi-agent load.
+  Earlier versions triggered a full ``surface()`` rescan when the queue hit
+  256 items; this caused a perpetual-rescan stall: the rescan took ~15 min,
+  queued events accumulated, and the queue immediately overflowed again when
+  the rescan finished.  The overflow-to-rescan shortcut is now removed — the
+  queue drains normally.  Kernel-level inotify queue overflow (IN_Q_OVERFLOW)
+  is handled separately via ``_schedule_rescan()``, which may be called from
+  an ``on_error`` handler in a future version.
 """
 from __future__ import annotations
 
@@ -43,9 +49,12 @@ from scry.config import (
 )
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
 
-# When the pending-event queue exceeds this size, discard individual events
-# and schedule a full surface() rescan instead.  Prevents memory growth and
-# handles inotify IN_Q_OVERFLOW (which can silently drop hundreds of events).
+# Diagnostic threshold: log a warning when the pending-event queue exceeds
+# this many items.  Used for monitoring only; does NOT trigger a rescan.
+# (Earlier versions used this to schedule a full surface() rescan, which
+# caused a perpetual-stall: the 15-min rescan blocked the writer thread,
+# new events re-triggered the overflow on completion, and the cycle repeated.
+# See v0.33.0 release notes.)
 OVERFLOW_QUEUE_THRESHOLD: int = 256
 
 
@@ -405,10 +414,7 @@ class ScryWatcher:
     # ------------------------------------------------------------------
 
     def _enqueue_modify(self, abs_path: str) -> None:
-        """Post-debounce: enqueue a modify event or trigger overflow rescan."""
-        if self._write_queue.qsize() >= OVERFLOW_QUEUE_THRESHOLD:
-            self._schedule_rescan("overflow: modify queue exceeded threshold")
-            return
+        """Post-debounce: enqueue a modify event."""
         path = Path(abs_path)
         if path.exists() and path.is_file():
             self._write_queue.put(("modify", abs_path))
