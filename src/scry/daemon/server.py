@@ -251,8 +251,24 @@ class DaemonServer:
         except Exception:
             pass
 
-        # Migrations first so DB file exists before catch-up scan.
-        run_migrations(db_path=self._db_path)
+        # Open write connection EARLY — before migrations and catch-up scan.
+        #
+        # With _write_conn open, the daemon has a registered writer in the
+        # shared SHM for the ENTIRE startup sequence.  An external read-write
+        # process opening the DB during migrations or the catch-up scan will
+        # see the daemon's writer registration and cannot safely truncate the
+        # WAL (SQLite requires all readers to have passed mxFrame before a
+        # TRUNCATE checkpoint can proceed).
+        #
+        # Previously _write_conn was opened AFTER the catch-up scan, leaving
+        # a multi-second window where an external read-write process could
+        # checkpoint+truncate the WAL and produce the WAL=0-bytes/SHM-
+        # mxFrame=225 "disk I/O error" state observed on 2026-12-15T14Z
+        # (the fix in v0.44.0 guarded startup but not this window).
+        self._write_conn = get_db(self._db_path)
+
+        # Run migrations on the write connection (avoids a second connection).
+        run_migrations(conn=self._write_conn)
 
         # Bind the socket before the catch-up scan so clients can connect
         # immediately (e.g. connect_or_spawn's ping waits only 10 s).
@@ -275,10 +291,8 @@ class DaemonServer:
 
         # Catch-up scan: index files changed while daemon was down.
         # Runs while the socket is already accepting connections.
+        # Uses _write_conn directly — no second connection opened.
         self._catch_up_scan()
-
-        # Open write connection (single write conn for the daemon lifetime).
-        self._write_conn = get_db(self._db_path)
 
         # Start watcher AFTER catch-up scan (avoid double-indexing).
         self._watcher = ScryWatcher(
@@ -334,6 +348,17 @@ class DaemonServer:
                 # to the main DB and resets the WAL write position.  This
                 # leaves the DB in a clean, non-corrupted state even if
                 # concurrent reader connections prevent a full TRUNCATE.
+                #
+                # Set a short busy_timeout (500 ms) BEFORE the checkpoint.
+                # With an empty or corrupt WAL, wal_checkpoint(RESTART) can
+                # block for 20–30 s waiting for reader locks that will never
+                # be released (observed 2026-12-14Z).  500 ms is enough for
+                # normal contention; on a corrupt WAL, the checkpoint will
+                # fail quickly (OperationalError) and we fall through to close.
+                try:
+                    self._write_conn.execute("PRAGMA busy_timeout = 500")
+                except Exception:
+                    pass
                 try:
                     self._write_conn.execute("PRAGMA wal_checkpoint(RESTART)")
                 except Exception:
@@ -395,6 +420,53 @@ class DaemonServer:
             self._lock_fd = None
 
     # ------------------------------------------------------------------
+    # Private: self-heal
+    # ------------------------------------------------------------------
+
+    def _reconnect_write_conn(self) -> None:
+        """Close _write_conn, delete the stale SHM, and reopen.
+
+        Call only while holding _write_lock.  Recovers from the
+        WAL=0-bytes/SHM-mxFrame>0 split-brain that causes
+        ``disk I/O error`` for all readers.
+
+        Steps:
+          1. Close the current (broken) _write_conn.
+          2. Delete the WAL-index SHM so the next open gets a fresh one
+             with the correct mxFrame.
+          3. Reopen via get_db() — SQLite recreates the SHM automatically.
+        """
+        # Close the broken connection first.
+        if self._write_conn is not None:
+            try:
+                self._write_conn.close()
+            except Exception:
+                pass
+            self._write_conn = None
+
+        # Delete the stale SHM so the next open rebuilds it correctly.
+        shm_path = Path(str(self._db_path) + "-shm")
+        try:
+            shm_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        # Reopen write connection — SQLite recreates the SHM.
+        try:
+            self._write_conn = get_db(self._db_path)
+            print(
+                "[scry daemon] _write_conn reconnected after disk I/O error",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:
+            print(
+                f"[scry daemon] FATAL: failed to reconnect _write_conn: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    # ------------------------------------------------------------------
     # Private: lock acquisition
     # ------------------------------------------------------------------
 
@@ -424,13 +496,16 @@ class DaemonServer:
     def _catch_up_scan(self) -> None:
         """Index all files changed while the daemon was down (FR12).
 
-        Uses a fresh connection so it doesn't interfere with the write
-        connection opened later.
+        Uses _write_conn directly (no extra connection opened).  Opening a
+        second read-write connection here would participate in the WAL-index
+        SHM and, on close, could checkpoint+truncate the WAL — the mechanism
+        that caused the 2026-12-15T14Z running-daemon outage.  Since
+        _scanning=True, no handler thread can concurrently use _write_conn,
+        so we access it directly (no lock needed during this phase).
         """
         from scry.service.surface import surface
-        conn = get_db(self._db_path)
         try:
-            result = surface(conn, force=False)
+            result = surface(self._write_conn, force=False)
             indexed = result.get("markers_indexed", 0)
             scanned = result.get("files_scanned", 0)
             if scanned > 0:
@@ -441,12 +516,15 @@ class DaemonServer:
                     flush=True,
                 )
         except Exception as exc:
+            # Rollback on failure so _write_conn is in a clean state.
+            try:
+                self._write_conn.rollback()
+            except Exception:
+                pass
             print(
                 f"[scry daemon] catch-up scan failed (non-fatal): {exc}",
                 file=sys.stderr,
             )
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # Private: Unix socket server
@@ -553,24 +631,58 @@ class DaemonServer:
                     ),
                 }
 
+            # Guard: reject write-method calls that arrive during shutdown.
+            # Without this, a handler thread that slips past the drain window
+            # in stop() tries to use _write_conn after it has been closed,
+            # or blocks forever on _write_lock after stop() already released it.
+            if self._stopped and method in ("surface", "sink"):
+                return {"ok": False, "error": "daemon is shutting down"}
+
             elif method == "surface":
                 from scry.service.surface import surface
-                with self._write_lock:
+                # Timeout acquire avoids permanent thread pile-up: if the write
+                # lock is held for > 30 s the caller gets an error rather than
+                # an indefinitely blocked connection.  30 s matches the write
+                # connection's busy_timeout so the two are consistent.
+                if not self._write_lock.acquire(timeout=30.0):
+                    return {
+                        "ok": False,
+                        "error": "write lock timeout; daemon may be overloaded",
+                    }
+                try:
                     result = surface(
                         self._write_conn,
                         force=params.get("force", False),
                         path=params.get("path"),
                     )
+                except sqlite3.OperationalError as exc:
+                    if "disk I/O error" in str(exc):
+                        # WAL/SHM split-brain: attempt self-heal before giving up.
+                        self._reconnect_write_conn()
+                    raise
+                finally:
+                    self._write_lock.release()
                 return {"ok": True, "result": result}
 
             elif method == "sink":
                 from scry.service.sink import sink
-                with self._write_lock:
+                if not self._write_lock.acquire(timeout=30.0):
+                    return {
+                        "ok": False,
+                        "error": "write lock timeout; daemon may be overloaded",
+                    }
+                try:
                     result = sink(
                         self._write_conn,
                         then_surface=params.get("then_surface", False),
                         project_root=self._project_root,
                     )
+                except sqlite3.OperationalError as exc:
+                    if "disk I/O error" in str(exc):
+                        self._reconnect_write_conn()
+                    raise
+                finally:
+                    self._write_lock.release()
                 return {"ok": True, "result": result}
 
             else:
