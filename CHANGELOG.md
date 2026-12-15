@@ -6,6 +6,42 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.2] - 2026-12-15
+
+### Fixed
+
+- **`surface(rebuild=True)` no longer produces a near-empty rebuilt DB
+  (the "6-doc rebuild" incident).** The mtime-skip optimization loaded
+  its cache from the live DB connection (`conn`). In rebuild mode
+  `conn` is the fully-populated live index while the write target
+  (`_wconn`) is a fresh empty DB; every file matched the cache and was
+  skipped, leaving the new DB with only the handful of files changed
+  since the last daemon write. Fix: `rebuild=True` now starts with an
+  empty mtime cache so every file is re-parsed and the rebuilt DB is
+  fully populated. `rebuild=True, force=True` already bypassed mtime
+  skip; this change applies the same behavior when `force` is omitted.
+
+- **`surface(rebuild=True)` now refuses to run while the scry daemon
+  owns the index.** A one-shot rebuild that swaps in a fresh DB severs
+  the daemon from its index inode: the daemon keeps writing to the
+  now-unlinked old file while callers query the near-empty new one.
+  `surface()` now attempts a non-blocking `fcntl.flock(LOCK_EX)` on
+  `daemon.lock` before starting a rebuild; if the lock is held it
+  raises `RuntimeError` with a message telling the caller to stop the
+  daemon first or route the operation through it.
+
+- **`surface(rebuild=True)` now refuses to swap in a rebuilt DB that
+  has fewer docs than the live one** (without `--force`).  After
+  building the new DB, the doc count is compared; if the new DB would
+  be a regression the swap is aborted and `RuntimeError` is raised,
+  leaving the new DB on disk as `project.db.new` for inspection.
+  `--force` overrides this guard.
+
+- **`surface(rebuild=True)` now preserves the old DB as a dated copy
+  before the atomic swap.**  The backup is named
+  `project.db.pre-rebuild-<ISO-timestamp>` and is a best-effort
+  `shutil.copy2`; failures are non-fatal and do not block the swap.
+
 ## [0.47.2] - 2026-12-15
 
 ### Fixed

@@ -1016,12 +1016,44 @@ def surface(
     # --- Rebuild mode setup ---
     # _wconn is the write target throughout; defaults to conn so the non-rebuild
     # path is completely unchanged. In rebuild mode _wconn is a fresh connection
-    # to project.db.new while conn is used only as a read source for the mtime
-    # cache (preserving Option A skip on the new DB).
+    # to project.db.new; conn is used only for the doc-count guard.
     _wconn: sqlite3.Connection = conn
     _new_db_path: Path | None = None
     _flag_path: Path | None = None
     _db_path: Path | None = None
+
+    if rebuild:
+        # Daemon ownership guard: refuse to swap the live index while a daemon
+        # process holds daemon.lock.  A one-shot rebuild that swaps in a fresh
+        # DB severs the daemon from its index and leaves it writing to an
+        # unlinked inode (the exact incident that produced a 6-doc live index).
+        import fcntl as _fcntl
+        from scry.daemon.client import get_daemon_lock_path as _get_lock_path
+        _lock_path = _get_lock_path(root)
+        if _lock_path.exists():
+            try:
+                _lfd = os.open(str(_lock_path), os.O_RDONLY)
+                try:
+                    _fcntl.flock(_lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    # Acquired → no live daemon; release and proceed.
+                    _fcntl.flock(_lfd, _fcntl.LOCK_UN)
+                except BlockingIOError:
+                    _pid_text = ""
+                    try:
+                        _pid_text = f" (pid {_lock_path.read_text().strip()})"
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"scry daemon is running{_pid_text} and owns the index. "
+                        "Stop the daemon first (`scry daemon stop`) or route "
+                        "this rebuild through the daemon (`scry surface`)."
+                    )
+                finally:
+                    os.close(_lfd)
+            except RuntimeError:
+                raise
+            except OSError:
+                pass  # lock file unreadable — proceed cautiously
 
     if rebuild:
         from scry.config import get_db_path as _get_db_path
@@ -1359,6 +1391,34 @@ def surface(
                     except OSError:
                         pass
             if _rebuild_ok and _new_db_path.exists():
+                # Doc-count swap guard: refuse to replace the live DB with one
+                # that has fewer docs unless --force was given.  Catches the
+                # class of bugs where the new DB is underpopulated (mtime-skip
+                # on empty write-target, parser regression, etc.).
+                # _new_db_path is left in place on abort so it can be inspected.
+                if not force:
+                    _old_count: int = 0
+                    _new_count: int = 0
+                    try:
+                        _old_count = conn.execute(
+                            "SELECT COUNT(*) FROM scry__doc"
+                        ).fetchone()[0]
+                        _nc = sqlite3.connect(str(_new_db_path), timeout=5)
+                        _nc.row_factory = sqlite3.Row
+                        _new_count = _nc.execute(
+                            "SELECT COUNT(*) FROM scry__doc"
+                        ).fetchone()[0]
+                        _nc.close()
+                    except Exception:
+                        pass  # counts are best-effort; zero means guard passes
+                    if _old_count > 0 and _new_count < _old_count:
+                        raise RebuildAbortedError(
+                            f"rebuild produced {_new_count} docs but live DB "
+                            f"has {_old_count}; refusing swap — the new index "
+                            "would be a regression.  Pass --force to override.  "
+                            f"New DB preserved at: {_new_db_path}"
+                        )
+
                 # Preserve old DB as a dated copy before the atomic swap so
                 # it can be recovered if the new DB proves problematic.
                 # Only when the old DB actually exists (first-time builds
