@@ -1129,8 +1129,27 @@ class ScryWatcher:
         """
         if self._stopped:
             return
-        self._schedule_rescan("periodic rescan (exclude_dirs coverage)")
+        if self._exclude_dirs or self._track_tree_dirs:
+            # v0.52.4: stat-only sweep of the paths inotify does not cover
+            # instead of a full surface() pass (see scry.service.sweep).
+            self._schedule_sweep()
+        else:
+            self._schedule_rescan("periodic rescan (exclude_dirs coverage)")
         self._start_periodic_rescan()  # re-arm
+
+    def _schedule_sweep(self) -> None:
+        """Enqueue a periodic stat-sweep (priority 0, shares the rescan guard).
+
+        Uses the same ``_rescan_pending`` flag and cooldown as
+        ``_schedule_rescan()`` so a sweep never stacks on a full rescan.
+        """
+        with self._rescan_lock:
+            if self._rescan_pending:
+                return
+            if time.monotonic() - self._last_rescan_time < _RESCAN_COOLDOWN_S:
+                return
+            self._rescan_pending = True
+        self._write_queue.put((0, next(self._write_seq), ("sweep", "")))
 
     def _write_index_heartbeat(self) -> None:
         """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
@@ -1199,6 +1218,28 @@ class ScryWatcher:
                         # path_str is already a relative prefix (ends with /)
                         handle_subtree_deletion(conn, path_str)
                         self._write_index_heartbeat()
+                    elif kind == "sweep":
+                        from scry.service.sweep import sweep as _sweep
+                        try:
+                            _t0 = time.monotonic()
+                            _res = _sweep(
+                                conn,
+                                self.project_root,
+                                self._exclude_dirs | self._track_tree_dirs,
+                            )
+                            print(
+                                f"[scry watcher] sweep complete: "
+                                f"{_res['checked']} checked, {_res['changed']} changed, "
+                                f"{_res['flagged_missing']} missing "
+                                f"in {time.monotonic() - _t0:.1f}s",
+                                file=sys.stderr,
+                            )
+                            if _res["changed"]:
+                                self._write_index_heartbeat()
+                        finally:
+                            with self._rescan_lock:
+                                self._rescan_pending = False
+                                self._last_rescan_time = time.monotonic()
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count

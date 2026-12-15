@@ -6,6 +6,31 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.4] - 2026-12-15
+
+### Fixed
+
+- **Periodic rescan no longer pins the daemon near 100% CPU on very
+  large trees.**  With `[watch] periodic_rescan_s` set, each tick ran a
+  full `surface()` pass.  On a ~34k-file project (about 26k files under
+  `agent/runtime/tracks`) one pass took about as long as the 60 s
+  interval, so the writer thread never idled and the hourly health probe
+  failed on CPU and on canary latency.
+
+  When `exclude_dirs` or `watch_track_tree_dirs` is configured, the tick
+  now runs `scry.service.sweep.sweep()` over those paths instead: one
+  `os.scandir` walk with one `stat` per file, compared against the
+  `scry__file` mtime cache; only files whose mtime changed go through
+  the gitignore/scryignore check and `reindex_file()`.  It prunes the
+  same things `surface()` prunes (dot-directories, `EXCLUDED_DIRS`,
+  `scan_exclude_dirs`, `exclude_filenames`), soft-flags docs whose file
+  is gone, and does not follow directory symlinks.  Measured on the
+  reflection project: 0.35 s CPU per pass (about 0.6% of one core at a
+  60 s interval), versus about 60 s.  The latency guarantee is
+  unchanged: a marker change in a path without an inotify watch is
+  indexed within one interval.  Projects with neither setting keep the
+  full `surface()` periodic rescan.
+
 ## [0.52.2] - 2026-12-15
 
 ### Fixed

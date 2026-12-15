@@ -1,0 +1,211 @@
+"""Cheap incremental sweep for the periodic rescan (v0.52.4).
+
+``surface()`` is correct but expensive on very large trees: it resolves
+every path, evaluates .gitignore/.scryignore per file, and builds a
+``pathlib.Path`` per entry.  On a ~34k-file project that costs about as
+long as the 60 s periodic-rescan interval, so the writer thread never
+idles (daemon at ~97 % CPU).
+
+``sweep()`` keeps the same guarantee -- a marker change in a path with no
+inotify watch is indexed within one interval -- at a fraction of the cost:
+
+  1. one ``os.scandir`` walk, plain-string paths, one ``stat`` per file;
+  2. compare that mtime with the ``scry__file.last_modified`` cache;
+  3. only files whose mtime differs go through the ignore checks and
+     ``reindex_file()`` (the same call ``surface()`` makes).
+
+It prunes the same things ``surface()`` prunes (dot-directories,
+``EXCLUDED_DIRS``, ``scan_exclude_dirs``, ``exclude_filenames``) and does
+not follow directory symlinks.  It does not ``resolve()`` anything.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from scry.config import (
+    EXCLUDED_DIRS,
+    get_body_config,
+    get_link_fix_config,
+    get_marker_scopes,
+    get_scan_exclude_dirs,
+    get_watch_exclude_filenames,
+)
+
+_BATCH_SIZE = 50
+
+
+def _load_cache(conn: sqlite3.Connection) -> dict[str, float]:
+    cache: dict[str, float] = {}
+    try:
+        rows = conn.execute("SELECT path, last_modified FROM scry__file").fetchall()
+    except sqlite3.OperationalError:
+        return cache
+    for r in rows:
+        try:
+            cache[r[0]] = float(r[1])
+        except (TypeError, ValueError):
+            pass
+    return cache
+
+
+def _ignored(fp: Path, root: Path, spec_cache: dict[Path, tuple[Any, Any]]) -> bool:
+    """True if *fp* matches a .gitignore/.scryignore in any ancestor dir.
+
+    Called only for files whose mtime changed, so the per-call cost does not
+    matter; ancestor specs are memoised for the duration of one sweep.
+    """
+    from scry.service.surface import _load_gitignore_spec, _load_scryignore_spec
+
+    d = fp.parent
+    while True:
+        if d not in spec_cache:
+            spec_cache[d] = (_load_gitignore_spec(d), _load_scryignore_spec(d))
+        for spec in spec_cache[d]:
+            if spec is None:
+                continue
+            try:
+                if spec.match_file(str(fp.relative_to(d))):
+                    return True
+            except ValueError:
+                pass
+        if d == root or d.parent == d:
+            return False
+        d = d.parent
+
+
+def sweep(
+    conn: sqlite3.Connection,
+    project_root: Path,
+    roots: Iterable[str],
+) -> dict[str, int]:
+    """Index changed files under *roots* (paths relative to *project_root*).
+
+    Returns counts: ``checked``, ``changed``, ``flagged_missing``.
+    """
+    root = Path(project_root)
+    body_cfg = get_body_config(root)
+    scopes = get_marker_scopes(root)
+    lf_cfg = get_link_fix_config(root)
+    scan_excl = get_scan_exclude_dirs(root)
+    excl_names = get_watch_exclude_filenames(root)
+    cache = _load_cache(conn)
+
+    from scry.service.surface import reindex_file
+
+    root_s = str(root)
+    visited: set[str] = set()
+    spec_cache: dict[Path, tuple[Any, Any]] = {}
+    checked = changed = pending = 0
+    swept_prefixes: list[str] = []
+
+    def _is_scan_excluded(rel: str) -> bool:
+        for e in scan_excl:
+            if rel == e or rel.startswith(e + "/"):
+                return True
+        return False
+
+    for top in sorted(set(roots)):
+        top = top.strip("/")
+        if not top or _is_scan_excluded(top):
+            continue
+        if not os.path.isdir(os.path.join(root_s, top)):
+            continue
+        swept_prefixes.append(top)
+        stack = [top]
+        while stack:
+            rel_dir = stack.pop()
+            try:
+                it = os.scandir(os.path.join(root_s, rel_dir))
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    rel = rel_dir + "/" + name
+                    if is_dir:
+                        if (
+                            name.startswith(".")
+                            or name in EXCLUDED_DIRS
+                            or _is_scan_excluded(rel)
+                        ):
+                            continue
+                        stack.append(rel)
+                        continue
+                    if name in excl_names:
+                        continue
+                    try:
+                        if not entry.is_file():  # follows file symlinks
+                            continue
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    checked += 1
+                    visited.add(rel)
+                    if cache.get(rel) == mtime:
+                        continue
+                    fp = root / rel
+                    if _ignored(fp, root, spec_cache):
+                        continue
+                    try:
+                        reindex_file(
+                            conn,
+                            fp,
+                            root,
+                            _commit=False,
+                            _body_config=body_cfg,
+                            _marker_scopes=scopes,
+                            _link_fix_config=lf_cfg,
+                        )
+                        # mtime stub, stored as str() so float(str(x)) == x
+                        # (same convention as surface()).
+                        conn.execute(
+                            """INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
+                               VALUES (?, NULL, '', '', ?)
+                               ON CONFLICT(path) DO UPDATE SET last_modified = excluded.last_modified""",
+                            (rel, str(mtime)),
+                        )
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        pending = 0
+                        continue
+                    changed += 1
+                    pending += 1
+                    if pending >= _BATCH_SIZE:
+                        conn.commit()
+                        pending = 0
+
+    # Flag docs under swept roots whose file is gone (soft delete, as surface()).
+    flagged = 0
+    now = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for prefix in swept_prefixes:
+        try:
+            rows = conn.execute(
+                "SELECT id, current_path FROM scry__doc "
+                "WHERE missing_since IS NULL AND current_path LIKE ?",
+                (prefix + "/%",),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for r in rows:
+            cp = r[1]
+            if cp and cp not in visited and not os.path.exists(os.path.join(root_s, cp)):
+                conn.execute(
+                    "UPDATE scry__doc SET missing_since = ? WHERE id = ?", (now, r[0])
+                )
+                flagged += 1
+                pending += 1
+    if pending:
+        conn.commit()
+    return {"checked": checked, "changed": changed, "flagged_missing": flagged}
