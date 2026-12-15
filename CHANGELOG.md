@@ -6,6 +6,71 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-15
+
+### Fixed
+
+- **Daemon startup SHM cleanup: stale WAL-index from SIGKILL recovery.**
+  When the daemon process is killed via SIGKILL (or any path that bypasses
+  `stop()`), SQLite's WAL-index shared-memory file (`.db-shm`) survives on
+  disk with stale `mxFrame` data. The next daemon startup opens the DB,
+  finds a non-zero `mxFrame` in the stale SHM, and returns "disk I/O error"
+  for all readers. v0.44.0 adds SHM cleanup in `start()` before running
+  migrations: if `.db-shm` exists and contains a non-zero `mxFrame` while
+  the WAL file is absent or zero-length, the SHM file is deleted so SQLite
+  begins with a clean state. This covers the SIGKILL recovery path that
+  v0.43.0's `stop()`-side SHM delete could not reach.
+
+## [0.43.0] - 2026-12-15
+
+### Fixed
+
+- **Daemon shutdown SHM cleanup: stale WAL-index on clean restart.** When
+  the daemon exits normally, SQLite's `os._exit(0)` path does not guarantee
+  that the `MAP_SHARED` mmap backing the WAL-index shared-memory file is
+  flushed to disk. The result is a stale `.db-shm` with `mxFrame > 0` while
+  the WAL file is 0 bytes, causing "disk I/O error" for all readers on the
+  next daemon startup. v0.43.0 adds an explicit SHM delete in `stop()` after
+  closing the connection, ensuring clean state on the next open.
+
+- **Health probe connection leak: 30-connection accumulation in canary
+  loop.** `check_scry_health.py`'s canary loop opened an MCP connection per
+  iteration and never closed it. After 30 health checks (≈30 minutes at
+  1/min), the daemon had 30 open client connections against the same DB, all
+  competing for write locks. v0.43.0 uses a context manager around each
+  client connect/disconnect to guarantee cleanup.
+
+## [0.42.0] - 2026-12-15
+
+### Fixed
+
+- **Watcher `_rescan_pending` stuck True after rescan completes.** The flag
+  was set to `True` on overflow and never reset after the rescan task ran,
+  causing all subsequent modify/delete events to be permanently skipped. The
+  fix resets `_rescan_pending` to `False` immediately after the rescan
+  completes in the writer loop.
+
+- **Tool connections use read-only mode (n=0 sibling check).** MCP tool
+  connections (`scry serve`) now open the SQLite DB in read-only mode
+  (`?mode=ro`) to avoid write-lock contention with the daemon's exclusive
+  writer connection.
+
+## [0.41.0] - 2026-12-15
+
+### Fixed
+
+- **Watcher connection recovery: `conn.rollback()` after SQLite errors.**
+  When the watcher's DB connection hits a lock error mid-write, any
+  uncommitted transaction held on the connection prevents subsequent writes
+  from succeeding. v0.41.0 calls `conn.rollback()` in the exception handler
+  before retrying, releasing the implicit transaction.
+
+- **Conditional heartbeat: suppress heartbeat writes when DB is locked.**
+  Previously, the heartbeat writer would attempt a DB write every 5 seconds
+  regardless of lock state, contributing to contention during overflow
+  recovery. The heartbeat write is now skipped when the connection is in an
+  error state.
+
 ## [0.40.0] - 2026-12-15
 
 ### Fixed
