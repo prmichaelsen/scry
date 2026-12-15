@@ -6,6 +6,31 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-15
+
+### Fixed
+
+- **Overflow rescan stall: modify/delete events queued ahead of rescan
+  are now skipped when a rescan is pending.** On projects with 150+ active
+  tracks, the kernel inotify queue overflows continuously. Each overflow
+  signals the watcher to run a `surface()` rescan after a 10s backoff.
+  During those 10s, hundreds of `("modify", path)` items accumulate in the
+  write queue ahead of the `("rescan", "")` item. The single-threaded writer
+  loop processed them in order — running `reindex_file()` for each — which
+  kept the queue backed up for 2+ minutes, causing the rescan to execute
+  well past the 120s canary-index window. The writer loop now skips
+  `modify`, `delete`, and `subtree_delete` events when `_rescan_pending`
+  is `True`; the upcoming rescan covers all pending changes. Canary files
+  written during a continuous overflow flood are indexed within seconds of
+  the rescan firing rather than minutes later.
+
+- **Overflow log message now only printed when a rescan is actually
+  scheduled.** Previously, `_on_overflow()` logged "scheduling rescan"
+  for every overflow signal including suppressed ones (22 entries for a
+  burst of 22 overflows). The log message is now printed only after
+  confirming a timer was just started (the leading-edge case), so the
+  log count equals the number of actual rescans scheduled.
+
 ## [0.38.0] - 2026-12-15
 
 ### Fixed

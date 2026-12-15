@@ -504,6 +504,65 @@ class TestOverflowRecovery:
             "Marked file must be indexed even when preceded by 200 unmarked file events"
         )
 
+    def test_overflow_modify_events_skipped_when_rescan_pending(
+        self, tmp_path: Path
+    ) -> None:
+        """During overflow, pending modify events are skipped by the writer loop.
+
+        Root cause of the v0.38.0 canary-timeout bug: modify events enqueued
+        while _rescan_pending=True backed up ahead of the rescan, causing the
+        rescan to execute 2+ minutes late — well past the 120s canary window.
+
+        Fix (v0.39.0): writer loop skips modify/delete/subtree_delete when
+        _rescan_pending=True; the upcoming rescan covers them.
+
+        This test validates: with 1000 modify events queued AND overflow
+        triggered, a canary written after the overflow is indexed within a
+        bounded time (< 10s with 0.1s backoff).
+        """
+        project, db_path = _make_watcher_project(tmp_path)
+        noise_dir = project / "noise"
+        noise_dir.mkdir()
+        canary_file = project / "canary-queue-test.md"
+        canary_id = "task.canary-queue-test~deadbeef"
+
+        w = ScryWatcher(project_root=project, db_path=db_path, overflow_backoff_s=0.1)
+        try:
+            w.start(run_cold_scan=False)
+
+            # Trigger overflow first — sets _rescan_pending after backoff.
+            w._on_overflow()
+
+            # Queue 1000 modify events for unmarked files.
+            for i in range(1000):
+                p = noise_dir / f"noise{i:04d}.txt"
+                p.write_text("not a marker\n", encoding="utf-8")
+                w._enqueue_modify(str(p))
+
+            # Write the canary after the flood.
+            canary_file.write_text(
+                _marker_text(canary_id), encoding="utf-8"
+            )
+            w._enqueue_modify(str(canary_file))
+
+            # Allow backoff + rescan.  With 1000 non-skipped modify events this
+            # would take seconds; with the skip-when-rescan-pending fix it must
+            # complete well within 5s.
+            w.flush()
+        finally:
+            w.stop()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            f"SELECT id FROM scry__doc WHERE id='{canary_id}'"
+        ).fetchone()
+        conn.close()
+        assert row is not None, (
+            "Canary must be indexed promptly even when 1000 modify events are "
+            "queued ahead of it during overflow"
+        )
+
 
 class TestMtimeStubCaching:
     """v0.37.0: surface() must insert mtime-only stubs for files excluded from

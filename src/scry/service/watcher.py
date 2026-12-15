@@ -597,11 +597,6 @@ class ScryWatcher:
         if not self.is_primary:
             return
         self._overflow_count += 1
-        print(
-            f"[scry watcher] inotify overflow #{self._overflow_count} detected — "
-            f"scheduling rescan after {self._overflow_backoff_s:.0f}s backoff",
-            file=sys.stderr,
-        )
         # Rate-limit (leading edge): schedule a rescan on the FIRST overflow
         # signal in this window.  If a timer is already running, suppress —
         # don't reset it.  The timer callback clears _overflow_timer so the
@@ -609,6 +604,7 @@ class ScryWatcher:
         with self._overflow_timer_lock:
             if self._overflow_timer is not None:
                 # Already scheduled — suppress without resetting the deadline.
+                # Still increment the counter (above) for log context.
                 return
             t = threading.Timer(
                 self._overflow_backoff_s,
@@ -618,6 +614,11 @@ class ScryWatcher:
             t.daemon = True
             t.start()
             self._overflow_timer = t
+        print(
+            f"[scry watcher] inotify overflow #{self._overflow_count} detected — "
+            f"scheduling rescan after {self._overflow_backoff_s:.0f}s backoff",
+            file=sys.stderr,
+        )
 
     def _schedule_rescan_and_clear_overflow_timer(self, reason: str = "") -> None:
         """Timer callback: clear the overflow timer then schedule the rescan.
@@ -669,21 +670,27 @@ class ScryWatcher:
                 kind, path_str = item
                 try:
                     if kind == "modify":
-                        path = Path(path_str)
-                        if path.exists() and path.is_file():
-                            reindex_file(conn, path, self.project_root)
-                            self._write_index_heartbeat()
+                        # Skip when a rescan is pending: the rescan will cover
+                        # this event, and processing it now only backs up the
+                        # queue ahead of the rescan (causing canary timeouts).
+                        if not self._rescan_pending:
+                            path = Path(path_str)
+                            if path.exists() and path.is_file():
+                                reindex_file(conn, path, self.project_root)
+                                self._write_index_heartbeat()
                     elif kind == "delete":
-                        try:
-                            rel = str(Path(path_str).relative_to(self.project_root))
-                            handle_file_deletion(conn, rel)
-                            self._write_index_heartbeat()
-                        except ValueError:
-                            pass
+                        if not self._rescan_pending:
+                            try:
+                                rel = str(Path(path_str).relative_to(self.project_root))
+                                handle_file_deletion(conn, rel)
+                                self._write_index_heartbeat()
+                            except ValueError:
+                                pass
                     elif kind == "subtree_delete":
-                        # path_str is already a relative prefix (ends with /)
-                        handle_subtree_deletion(conn, path_str)
-                        self._write_index_heartbeat()
+                        if not self._rescan_pending:
+                            # path_str is already a relative prefix (ends with /)
+                            handle_subtree_deletion(conn, path_str)
+                            self._write_index_heartbeat()
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count
