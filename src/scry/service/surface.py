@@ -29,6 +29,7 @@ class RebuildAbortedError(RuntimeError):
 from scry.config import (
     BINARY_SNIFF_BYTES,
     EXCLUDED_DIRS,
+    MAX_INDEXABLE_FILE_BYTES,
     BodyConfig,
     LinkFixConfig,
     MarkerScopes,
@@ -748,6 +749,11 @@ def reindex_file(
             excludes this file.
     """
     rel_path = str(abs_path.relative_to(project_root))
+    try:
+        if abs_path.stat().st_size > MAX_INDEXABLE_FILE_BYTES:
+            return ParseResult()
+    except OSError:
+        return ParseResult()
     if _is_binary(abs_path):
         return ParseResult()
     try:
