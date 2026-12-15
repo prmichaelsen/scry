@@ -223,6 +223,34 @@ runs a cold scan on startup; secondaries observe and wait.
 On file deletion: docs are soft-deleted (`missing_since` set);
 anchors and binds are hard-deleted.
 
+### Large projects with many concurrent writers
+
+On Linux, `fs.inotify.max_queued_events` defaults to 16 384. Projects
+with many simultaneous writers (e.g. 150+ agent tracks each writing
+operational files every minute) can exhaust this, causing the kernel to
+drop inotify events (`IN_Q_OVERFLOW`). scry-mcp detects overflow via its
+`on_error` handler and schedules a coalesced catch-up rescan after a 10 s
+backoff, so the index recovers automatically without stalling.
+
+If overflow rescans happen frequently, optionally raise the kernel limit:
+
+```bash
+echo fs.inotify.max_queued_events=524288 | sudo tee /etc/sysctl.d/99-inotify.conf
+sudo sysctl -p
+```
+
+You can also exclude high-frequency operational filenames that never carry
+`@scry.entry` markers. Add them to `[watch] exclude_filenames` in
+`.scry/config.toml`:
+
+```toml
+[watch]
+exclude_filenames = ["dispatch-skip-count.txt", "gate-log.jsonl"]
+```
+
+This reduces Python processing cost per event but does not prevent the
+kernel queue from filling — the automatic recovery handles that case.
+
 ## Tests
 
 ```bash
