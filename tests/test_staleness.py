@@ -214,13 +214,16 @@ class TestScryDbHealthWatcherFields:
         run_migrations(conn=c)
         c.close()
 
-        def _fake_get_db():
-            conn = sqlite3.connect(str(db_path), timeout=30)
-            conn.execute("PRAGMA journal_mode = WAL")
+        def _fake_get_db_readonly():
+            if db_path.exists():
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+            else:
+                conn = sqlite3.connect(str(db_path), timeout=30)
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.row_factory = sqlite3.Row
             return conn
 
-        with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
+        with patch("scry.tools.scry_db_health.get_db_readonly", _fake_get_db_readonly), \
              patch("scry.config.get_db_path", return_value=db_path), \
              patch("scry.config.get_project_root", return_value=db_path.parent), \
              patch(
@@ -268,7 +271,7 @@ class TestScryDbHealthWatcherFields:
         def _raises():
             raise Exception("file is not a database")
 
-        with patch("scry.tools.scry_db_health.get_db", side_effect=_raises), \
+        with patch("scry.tools.scry_db_health.get_db_readonly", side_effect=_raises), \
              patch("scry.config.get_db_path", return_value=db), \
              patch("scry.config.get_project_root", return_value=tmp_path), \
              patch("scry.tools._staleness.get_heartbeat_path", return_value=hb):
@@ -299,13 +302,16 @@ class TestQueryToolsStaleWarning:
             run_migrations(conn=c)
             c.close()
 
-            def _fake_get_db():
-                conn = sqlite3.connect(str(db), timeout=30)
-                conn.execute("PRAGMA journal_mode = WAL")
+            def _fake_get_db_readonly():
+                if db.exists():
+                    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+                else:
+                    conn = sqlite3.connect(str(db), timeout=30)
+                conn.execute("PRAGMA busy_timeout = 30000")
                 conn.row_factory = sqlite3.Row
                 return conn
 
-            with patch("scry.tools.scry_sql.get_db", _fake_get_db), \
+            with patch("scry.tools.scry_sql.get_db_readonly", _fake_get_db_readonly), \
                  patch(
                      "scry.tools._staleness.get_heartbeat_path",
                      return_value=hb_path or _P(td) / "no_heartbeat",
@@ -421,16 +427,19 @@ class TestScryDbHealthIndexStaleness:
         run_migrations(conn=c)
         c.close()
 
-        def _fake_get_db():
-            conn = sqlite3.connect(str(db_path), timeout=30)
-            conn.execute("PRAGMA journal_mode = WAL")
+        def _fake_get_db_readonly():
+            if db_path.exists():
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+            else:
+                conn = sqlite3.connect(str(db_path), timeout=30)
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.row_factory = sqlite3.Row
             return conn
 
         watcher_hb_path = watcher_hb or db_path.parent / "no_watcher_hb"
         index_hb_path = index_hb or db_path.parent / "no_index_hb"
 
-        with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
+        with patch("scry.tools.scry_db_health.get_db_readonly", _fake_get_db_readonly), \
              patch("scry.config.get_db_path", return_value=db_path), \
              patch("scry.config.get_project_root", return_value=db_path.parent), \
              patch("scry.tools._staleness.get_heartbeat_path", return_value=watcher_hb_path), \

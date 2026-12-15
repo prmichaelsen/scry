@@ -36,9 +36,16 @@ def _call_health(db_path: Path) -> dict:
     ``db_path.parent`` as the project root (where no heartbeat files exist),
     keeping tests isolated from the real running daemon.
     """
-    def _fake_get_db():
-        conn = sqlite3.connect(str(db_path), timeout=30)
-        conn.execute("PRAGMA journal_mode = WAL")
+    def _fake_get_db_readonly():
+        # Mirrors get_db_readonly() exactly: mode=ro when the file exists,
+        # falls back to read-write (get_db()) when it doesn't so tests that
+        # create a migrated DB can still work.  No PRAGMA journal_mode — that
+        # is a write operation and not part of the read-only path.
+        import os
+        if os.path.exists(str(db_path)):
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        else:
+            conn = sqlite3.connect(str(db_path), timeout=30)
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.row_factory = sqlite3.Row
         return conn
@@ -48,7 +55,7 @@ def _call_health(db_path: Path) -> dict:
     absent_hb = db_path.parent / ".scry" / "runtime" / "watcher_heartbeat"
     absent_idx_hb = db_path.parent / ".scry" / "runtime" / "index_heartbeat"
 
-    with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", _fake_get_db_readonly), \
          patch("scry.config.get_db_path", return_value=db_path), \
          patch("scry.config.get_project_root", return_value=db_path.parent), \
          patch("scry.tools._staleness.get_heartbeat_path", return_value=absent_hb), \
@@ -167,7 +174,7 @@ def test_health_corrupt_when_integrity_check_returns_non_ok(tmp_path):
         def close(self):
             self.closed = True
 
-    with patch("scry.tools.scry_db_health.get_db", return_value=_FakeConn()), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", return_value=_FakeConn()), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 
@@ -181,13 +188,13 @@ def test_health_corrupt_when_integrity_check_returns_non_ok(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_health_locked_when_open_raises_lock_error(tmp_path):
-    """A 'database is locked' error from get_db must produce status=locked."""
+    """A 'database is locked' error from get_db_readonly must produce status=locked."""
     db = tmp_path / "project.db"
 
     def _raises_lock():
         raise sqlite3.OperationalError("database is locked")
 
-    with patch("scry.tools.scry_db_health.get_db", side_effect=_raises_lock), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", side_effect=_raises_lock), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 
@@ -212,7 +219,7 @@ def test_health_locked_when_integrity_check_raises_lock(tmp_path):
         def close(self):
             pass
 
-    with patch("scry.tools.scry_db_health.get_db", return_value=_LockingConn()), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", return_value=_LockingConn()), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 
@@ -228,7 +235,7 @@ def test_health_locked_when_disk_io_error_on_open(tmp_path):
     def _raises_io():
         raise sqlite3.OperationalError("disk I/O error")
 
-    with patch("scry.tools.scry_db_health.get_db", side_effect=_raises_io), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", side_effect=_raises_io), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 

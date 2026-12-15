@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from scry.config import get_db
+from scry.config import get_db_readonly
 from scry.tools._common import serialize
 from scry.tools._staleness import INDEX_STALE_THRESHOLD_SECS, index_status_fields, watcher_status_fields
 
@@ -129,7 +129,7 @@ async def scry_db_health() -> str:
     }
 
     try:
-        conn = get_db()
+        conn = get_db_readonly()
     except sqlite3.OperationalError as exc:
         payload["status"] = _classify_open_error(exc)
         payload["error"] = str(exc)
@@ -142,7 +142,10 @@ async def scry_db_health() -> str:
     try:
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
+            # Covers both OperationalError (locked/io) and DatabaseError
+            # ("file is not a database" / SQLITE_NOTADB from a corrupt or
+            # non-SQLite file opened read-only).
             msg = str(exc).lower()
             if any(f in msg for f in _TRANSIENT_FRAGMENTS):
                 payload["status"] = "locked"

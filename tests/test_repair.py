@@ -157,9 +157,9 @@ def test_db_health_reports_fts_probe_ok_on_migrated_db(tmp_path):
     conn = _migrated_db(db)
     conn.close()
 
-    def _fake_get_db():
-        c = sqlite3.connect(str(db), timeout=30)
-        c.execute("PRAGMA journal_mode = WAL")
+    def _fake_get_db_readonly():
+        # Read-only mirror of get_db_readonly() — no PRAGMA journal_mode.
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
         c.execute("PRAGMA busy_timeout = 30000")
         c.row_factory = sqlite3.Row
         return c
@@ -167,7 +167,7 @@ def test_db_health_reports_fts_probe_ok_on_migrated_db(tmp_path):
     absent_hb = db.parent / ".scry" / "runtime" / "watcher_heartbeat"
     absent_idx_hb = db.parent / ".scry" / "runtime" / "index_heartbeat"
 
-    with patch("scry.tools.scry_db_health.get_db", _fake_get_db), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", _fake_get_db_readonly), \
          patch("scry.config.get_db_path", return_value=db), \
          patch("scry.config.get_project_root", return_value=db.parent), \
          patch("scry.tools._staleness.get_heartbeat_path", return_value=absent_hb), \
@@ -185,8 +185,6 @@ def test_db_health_reports_corrupt_on_fts_vtable_failure(tmp_path):
     from scry.tools.scry_db_health import scry_db_health
 
     db = tmp_path / "project.db"
-
-    call_count = [0]
 
     class _FaultyFTSConn:
         def execute(self, sql, *a, **kw):
@@ -208,7 +206,7 @@ def test_db_health_reports_corrupt_on_fts_vtable_failure(tmp_path):
         def close(self):
             pass
 
-    with patch("scry.tools.scry_db_health.get_db", return_value=_FaultyFTSConn()), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", return_value=_FaultyFTSConn()), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 
@@ -228,7 +226,7 @@ def test_db_health_fts_probe_null_on_locked_db(tmp_path):
     def _raises_lock():
         raise sqlite3.OperationalError("database is locked")
 
-    with patch("scry.tools.scry_db_health.get_db", side_effect=_raises_lock), \
+    with patch("scry.tools.scry_db_health.get_db_readonly", side_effect=_raises_lock), \
          patch("scry.config.get_db_path", return_value=db):
         out = _run(scry_db_health())
 
