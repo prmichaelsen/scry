@@ -168,6 +168,11 @@ def connect_or_spawn(
     )
 
 
+def _get_daemon_log_path(project_root: Path) -> Path:
+    """Return the daemon stderr log path: .scry/runtime/daemon.log."""
+    return project_root / ".scry" / "runtime" / "daemon.log"
+
+
 def _spawn_daemon(project_root: Path) -> None:
     """Launch `scry serve-daemon` in the background, double-forked on POSIX.
 
@@ -191,20 +196,28 @@ def _spawn_daemon(project_root: Path) -> None:
     On non-POSIX (Windows): ``os.fork`` is absent; fall back to single-fork
     with ``start_new_session=True``.  Zombie accumulation is not an issue on
     Windows.
+
+    stderr is captured to ``.scry/runtime/daemon.log`` (append mode) so that
+    crash tracebacks and SIGUSR1 faulthandler dumps are preserved for
+    post-mortem diagnosis.  Previously all daemon stderr was discarded.
     """
     env = os.environ.copy()
     env["SCRY_PROJECT_ROOT"] = str(project_root)
+    log_path = _get_daemon_log_path(project_root)
+    # Ensure the runtime dir exists before opening the log file.
+    log_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not hasattr(os, "fork"):
         # Non-POSIX fallback (Windows).
-        subprocess.Popen(
-            [sys.executable, "-m", "scry", "serve-daemon"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
+        with open(log_path, "ab") as log_fh:
+            subprocess.Popen(
+                [sys.executable, "-m", "scry", "serve-daemon"],
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
         return
 
     # POSIX: double-fork so daemon is reparented to init.
@@ -213,11 +226,15 @@ def _spawn_daemon(project_root: Path) -> None:
         # --- Intermediate child ---
         # Detach from the parent's session so the daemon gets its own.
         os.setsid()
+        # Open log before fork so the fd is valid when Popen inherits it.
+        # Using os._exit(0) below means no Python teardown runs in this
+        # process — the fd is closed by the kernel when this child exits.
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         # Spawn the daemon; start_new_session=True makes it session leader.
         subprocess.Popen(
             [sys.executable, "-m", "scry", "serve-daemon"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=log_fd,
             stdin=subprocess.DEVNULL,
             env=env,
             start_new_session=True,

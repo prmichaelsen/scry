@@ -1166,7 +1166,7 @@ wheels = [
 
 [[package]]
 name = "scry-mcp"
-version = "0.51.3"
+version = "0.52.1"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
