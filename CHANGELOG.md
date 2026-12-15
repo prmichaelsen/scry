@@ -6,6 +6,19 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-15
+
+### Fixed
+
+- **Sustained-flood overflow: leading rate-limit replaces trailing debounce.**
+  v0.36.0's `_on_overflow()` reset the backoff timer on every overflow
+  signal, which deferred the rescan indefinitely when overflows arrived
+  continuously (e.g. 150+ tracks writing every minute). Changed to a
+  leading-edge rate-limiter: the FIRST signal in a window schedules the
+  rescan after backoff_s; subsequent signals during that window are
+  suppressed without resetting the deadline. The rescan fires every
+  ~backoff_s even under sustained flooding.
+
 ## [0.36.0] - 2026-12-15
 
 ### Fixed

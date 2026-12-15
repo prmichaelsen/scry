@@ -578,12 +578,15 @@ class ScryWatcher:
         Called when inotify signals that events were dropped (IN_Q_OVERFLOW),
         or when a caller wants to trigger recovery (e.g. the health-monitor
         detecting a stale index).  Schedules a coalesced ``surface()`` rescan
-        after ``_overflow_backoff_s`` seconds so missed events are caught up
-        once the flood quiets.
+        after ``_overflow_backoff_s`` seconds so missed events are caught up.
 
         Design properties:
-        - Debounced: multiple overflow signals within the backoff window reset
-          the timer, so only one rescan fires per flood.
+        - Rate-limited (leading edge): the FIRST overflow signal in a window
+          schedules a rescan after backoff_s.  Subsequent signals within that
+          window are suppressed (timer not reset), so the rescan fires on a
+          predictable schedule even during sustained flooding.  Pure trailing-
+          debounce (cancel-and-restart on every signal) would defer the rescan
+          indefinitely when overflows arrive continuously.
         - Non-stacking: ``_schedule_rescan()``'s ``_rescan_pending`` flag
           prevents queuing a second rescan if the writer thread has not yet
           drained the first.
@@ -599,19 +602,33 @@ class ScryWatcher:
             f"scheduling rescan after {self._overflow_backoff_s:.0f}s backoff",
             file=sys.stderr,
         )
-        # Debounce: cancel any existing timer and start a fresh one so the
-        # rescan only runs after the flood has gone quiet for backoff_s.
+        # Rate-limit (leading edge): schedule a rescan on the FIRST overflow
+        # signal in this window.  If a timer is already running, suppress —
+        # don't reset it.  The timer callback clears _overflow_timer so the
+        # next flood can schedule a new one.
         with self._overflow_timer_lock:
             if self._overflow_timer is not None:
-                self._overflow_timer.cancel()
+                # Already scheduled — suppress without resetting the deadline.
+                return
             t = threading.Timer(
                 self._overflow_backoff_s,
-                self._schedule_rescan,
+                self._schedule_rescan_and_clear_overflow_timer,
                 args=("inotify overflow recovery",),
             )
             t.daemon = True
             t.start()
             self._overflow_timer = t
+
+    def _schedule_rescan_and_clear_overflow_timer(self, reason: str = "") -> None:
+        """Timer callback: clear the overflow timer then schedule the rescan.
+
+        Clearing the timer first allows a new overflow signal arriving after
+        this rescan starts to schedule the next rescan immediately (rather
+        than being suppressed because the now-stale timer is still set).
+        """
+        with self._overflow_timer_lock:
+            self._overflow_timer = None
+        self._schedule_rescan(reason)
 
     def _write_index_heartbeat(self) -> None:
         """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
