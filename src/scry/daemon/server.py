@@ -19,10 +19,14 @@ Exactly one daemon per project.  On start:
      immediately (even during the catch-up scan).  During the scan
      the daemon is in "scanning" state: ping always succeeds; surface
      and sink return a scanning error so callers can retry.
-  6. Catch-up scan: index any files changed while the daemon was down
-     (A1 §2.1 / FR12).  Uses _write_conn directly (no extra conn).
-  7. Start ScryWatcher (owns live-indexing; C4).
-  8. Mark scanning=False — write operations are now available.
+  6. Start ScryWatcher (owns live-indexing; C4) BEFORE catch-up scan.
+     This ensures inotify watches are live immediately at startup, so
+     health-probe canary writes are indexed within seconds even while
+     the catch-up scan is still running.
+  7. Mark scanning=False — write operations are now available.
+  8. Catch-up scan: index any files changed while the daemon was down
+     (A1 §2.1 / FR12).  Runs in a background thread with its own
+     connection (wal_autocheckpoint=0) so it does not block the watcher.
 
 Supported methods (all via Unix-socket JSON protocol):
   ping    → {version, pid}
@@ -289,17 +293,15 @@ class DaemonServer:
         )
         self._serve_thread.start()
 
-        # Catch-up scan: index files changed while daemon was down.
-        # Runs while the socket is already accepting connections.
-        # Uses _write_conn directly — no second connection opened.
-        self._catch_up_scan()
-
-        # Start watcher AFTER catch-up scan (avoid double-indexing).
+        # Start watcher BEFORE catch-up scan so inotify watches are live
+        # from daemon startup.  Health-probe canary writes (and any other
+        # file changes) are indexed within seconds even while the catch-up
+        # scan is still running in the background.
         self._watcher = ScryWatcher(
             project_root=self._project_root,
             db_path=self._db_path,
         )
-        # run_cold_scan=False: catch-up already ran above.
+        # run_cold_scan=False: catch-up will run below.
         self._watcher.start(run_cold_scan=False)
 
         # Start heartbeat thread — writes .scry/runtime/watcher_heartbeat
@@ -311,6 +313,16 @@ class DaemonServer:
 
         # Mark ready — write methods are now available.
         self._scanning = False
+
+        # Catch-up scan: index files changed while daemon was down.
+        # Runs in a background thread with its own connection so it does
+        # not block event delivery by the watcher.
+        _scan_thread = threading.Thread(
+            target=self._catch_up_scan_background,
+            daemon=True,
+            name="scry-catchup",
+        )
+        _scan_thread.start()
 
         # Block until stop() is called (the serve thread runs until then).
         if self._serve_thread is not None:
@@ -502,6 +514,9 @@ class DaemonServer:
         that caused the 2026-12-15T14Z running-daemon outage.  Since
         _scanning=True, no handler thread can concurrently use _write_conn,
         so we access it directly (no lock needed during this phase).
+
+        Retained for compatibility; prefer _catch_up_scan_background for new
+        startup flows where the watcher must be live before the scan runs.
         """
         from scry.service.surface import surface
         try:
@@ -525,6 +540,55 @@ class DaemonServer:
                 f"[scry daemon] catch-up scan failed (non-fatal): {exc}",
                 file=sys.stderr,
             )
+
+    def _catch_up_scan_background(self) -> None:
+        """Index files changed while the daemon was down (FR12) — background variant.
+
+        Runs in a background thread with its own DB connection so the watcher
+        can be live before the scan completes.  The existing _catch_up_scan
+        relies on _scanning=True to prevent concurrent _write_conn access; this
+        variant uses a separate connection instead.
+
+        WAL checkpoint safety: the second connection sets
+        ``wal_autocheckpoint=0`` to prevent it from triggering an automatic
+        WAL checkpoint+truncate when it closes.  _write_conn remains the
+        authoritative WAL registrant; the scan connection is a short-lived
+        writer that closes cleanly after the scan finishes.
+        """
+        from scry.service.surface import surface
+        from scry.db import get_db
+        conn = None
+        try:
+            conn = get_db(self._db_path)
+            # Disable auto-checkpoint: prevents this connection from truncating
+            # the WAL (the 2026-12-15T14Z outage mechanism) when it closes.
+            conn.execute("PRAGMA wal_autocheckpoint = 0")
+            result = surface(conn, force=False)
+            indexed = result.get("markers_indexed", 0)
+            scanned = result.get("files_scanned", 0)
+            if scanned > 0:
+                print(
+                    f"[scry daemon] catch-up scan (bg): {scanned} files, "
+                    f"{indexed} markers indexed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            print(
+                f"[scry daemon] catch-up scan failed (non-fatal): {exc}",
+                file=sys.stderr,
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Private: Unix socket server

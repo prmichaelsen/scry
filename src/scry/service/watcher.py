@@ -258,6 +258,20 @@ def _pid_alive(pid: int) -> bool:
         os.kill(pid, 0)
     except (OSError, ProcessLookupError):
         return False
+    # On Linux, treat zombie processes as dead: os.kill(pid, 0) succeeds for
+    # zombies (they remain in the process table until reaped), but they cannot
+    # hold a lock in any meaningful sense — the Python process has exited.
+    if sys.platform == "linux":
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+            for line in status.splitlines():
+                if line.startswith("State:"):
+                    # "State:\tZ (zombie)" — treat Z as dead
+                    if "\tZ" in line or " Z " in line:
+                        return False
+                    break
+        except OSError:
+            pass
     return True
 
 
