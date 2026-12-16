@@ -40,6 +40,9 @@ from scry.config import (
     get_marker_scopes,
     get_project_root,
     get_scan_exclude_dirs,
+    get_scan_exclude_subdir_names,
+    get_scan_project_dirs,
+    project_child_roots,
     get_watch_exclude_dirs,
     get_watch_exclude_filenames,
 )
@@ -238,6 +241,7 @@ def _matches_scope_globs(rel_path: str, globs: ScopeGlobs) -> bool:
 def _walk_project(
     root: Path,
     exclude_dirs: "frozenset[str] | None" = None,
+    exclude_names: "frozenset[str] | None" = None,
 ) -> Iterable[Path]:
     """Walk project tree following symlinks, with .gitignore and .scryignore filtering.
 
@@ -253,6 +257,8 @@ def _walk_project(
             inotify-watch registration use consistent exclusions.  ``None``
             means no extra directory exclusions (fall back to the existing
             ``EXCLUDED_DIRS`` and gitignore filtering).
+        exclude_names: Optional bare directory names pruned at any depth, in
+            addition to ``EXCLUDED_DIRS`` (``[watch] scan_exclude_subdir_names``).
     """
     visited: set[Path] = set()
     gitignore_specs: dict[Path, Any] = {}
@@ -296,6 +302,7 @@ def _walk_project(
         dirnames[:] = [
             d for d in dirnames
             if d not in EXCLUDED_DIRS
+            and not (exclude_names and d in exclude_names)
             and not d.startswith(".")
             # Prune dirs whose relative path matches an excluded dir prefix.
             and (
@@ -1134,7 +1141,26 @@ def surface(
         if path is None:
             # Full walk: warnings are derived state — wipe and rebuild from scratch.
             _wconn.execute("DELETE FROM scry__warning")
-            files_iter: Iterable[Path] = _walk_project(root, exclude_dirs=_walk_exclude_dirs)
+            _scan_names = get_scan_exclude_subdir_names(root)
+            _proj_dirs = get_scan_project_dirs(root)
+            files_iter: Iterable[Path] = _walk_project(
+                root,
+                # scan_project_dirs trees are walked child-by-child below.
+                exclude_dirs=_walk_exclude_dirs | _proj_dirs,
+                exclude_names=_scan_names,
+            )
+            if _proj_dirs:
+                # Each child of a scan_project_dirs entry is its own project
+                # root: its own .gitignore applies, the parent's does not, and
+                # paths stay under the apparent <dir>/<child>/ prefix.
+                import itertools
+                files_iter = itertools.chain(
+                    files_iter,
+                    *(
+                        _walk_project(root / c, exclude_names=_scan_names)
+                        for c in project_child_roots(root, _proj_dirs)
+                    ),
+                )
         elif scope_is_file:
             # Single file: _record_warnings in reindex_file handles per-file cleanup.
             files_iter = [abs_scope]  # type: ignore[assignment]
@@ -1261,17 +1287,17 @@ def surface(
         flagged = []
         if path is None:
             candidate_rows = _wconn.execute(
-                "SELECT id, current_path FROM scry__doc WHERE current_path IS NOT NULL"
+                "SELECT id, current_path, missing_since FROM scry__doc WHERE current_path IS NOT NULL"
             ).fetchall()
         elif scope_is_file:
             candidate_rows = _wconn.execute(
-                "SELECT id, current_path FROM scry__doc WHERE current_path = ?",
+                "SELECT id, current_path, missing_since FROM scry__doc WHERE current_path = ?",
                 (path,),
             ).fetchall()
         else:
             # Directory: match exact path (unlikely) or anything under it.
             candidate_rows = _wconn.execute(
-                "SELECT id, current_path FROM scry__doc "
+                "SELECT id, current_path, missing_since FROM scry__doc "
                 "WHERE current_path = ? OR current_path LIKE ?",
                 (path, path + "/%"),
             ).fetchall()
@@ -1284,6 +1310,14 @@ def surface(
                     (_now(), r["id"]),
                 )
                 flagged.append({"table": "scry__doc", "id": r["id"], "path": cp})
+            elif cp and r["missing_since"] is not None:
+                # File is on disk and was walked: clear a stale missing flag
+                # (set while its tree was scan-excluded; unchanged files are
+                # mtime-skipped so reindex_file never clears it).
+                _wconn.execute(
+                    "UPDATE scry__doc SET missing_since = NULL WHERE id = ?",
+                    (r["id"],),
+                )
 
         deleted: list[dict[str, Any]] = []
         if force:

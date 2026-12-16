@@ -6,6 +6,30 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.6] - 2026-12-16
+
+### Added
+
+- **`[watch] scan_project_dirs`** (opt-in).  Directories whose children are
+  independent sub-projects (reflection: `agent/projects`, mostly symlinks
+  to sibling repos).  `surface()` and the periodic sweep scan each child
+  as its own root: the child's own `.gitignore`/`.scryignore` apply, the
+  parent's do not (a parent that gitignores `agent/projects/` hid every
+  linked repo), child symlinks are followed, files keep their apparent
+  `<dir>/<child>/...` path so a linked repo cannot create duplicate rows,
+  and dangling symlinks are skipped.  Scan only; no watches are added.
+- **`[watch] scan_exclude_subdir_names`** (opt-in).  Bare directory names
+  pruned from both scan walks at any depth, for build output the built-in
+  `EXCLUDED_DIRS` does not cover (`build`, `Library`, `worktrees`, ...).
+
+### Fixed
+
+- A doc flagged `missing_since` while its tree was scan-excluded stayed
+  flagged after the tree was scanned again, because the mtime cache skipped
+  the unchanged file and `reindex_file()` never ran.  `surface()` and
+  `sweep()` now clear the flag for files they walk.  Behaviour for configs
+  without the new keys is otherwise unchanged.
+
 ## [0.52.5] - 2026-12-15
 
 ### Fixed
