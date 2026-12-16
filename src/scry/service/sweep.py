@@ -33,6 +33,9 @@ from scry.config import (
     get_link_fix_config,
     get_marker_scopes,
     get_scan_exclude_dirs,
+    get_scan_exclude_subdir_names,
+    get_scan_project_dirs,
+    project_child_roots,
     get_watch_exclude_filenames,
 )
 
@@ -92,6 +95,9 @@ def sweep(
     scopes = get_marker_scopes(root)
     lf_cfg = get_link_fix_config(root)
     scan_excl = get_scan_exclude_dirs(root)
+    scan_names = get_scan_exclude_subdir_names(root)
+    project_dirs = get_scan_project_dirs(root)
+    child_roots = project_child_roots(root, project_dirs) if project_dirs else []
     excl_names = get_watch_exclude_filenames(root)
     cache = _load_cache(conn)
 
@@ -104,17 +110,26 @@ def sweep(
     swept_prefixes: list[str] = []
 
     def _is_scan_excluded(rel: str) -> bool:
+        # scan_project_dirs is an explicit opt-in that wins over exclusions
+        # (including the watch-exclude fallback when scan_exclude_dirs is unset).
+        if any(rel.startswith(pd + "/") for pd in project_dirs):
+            return False
         for e in scan_excl:
             if rel == e or rel.startswith(e + "/"):
                 return True
         return False
 
-    for top in sorted(set(roots)):
-        top = top.strip("/")
+    # scan_project_dirs: each child is its own project root (own ignore
+    # files, parent's ignore rules not consulted); the container itself is
+    # never walked as a plain tree.
+    tops = sorted((set(r.strip("/") for r in roots) - project_dirs) | set(child_roots))
+    child_set = set(child_roots)
+    for top in tops:
         if not top or _is_scan_excluded(top):
             continue
         if not os.path.isdir(os.path.join(root_s, top)):
             continue
+        floor = root / top if top in child_set else root
         swept_prefixes.append(top)
         stack = [top]
         while stack:
@@ -135,6 +150,8 @@ def sweep(
                         if (
                             name.startswith(".")
                             or name in EXCLUDED_DIRS
+                            or name in scan_names
+                            or rel in project_dirs
                             or _is_scan_excluded(rel)
                         ):
                             continue
@@ -153,7 +170,7 @@ def sweep(
                     if cache.get(rel) == mtime:
                         continue
                     fp = root / rel
-                    if _ignored(fp, root, spec_cache):
+                    if _ignored(fp, floor, spec_cache):
                         continue
                     try:
                         reindex_file(
@@ -206,6 +223,24 @@ def sweep(
                 )
                 flagged += 1
                 pending += 1
+    # Heal docs flagged missing whose file is on disk (e.g. flagged by a full
+    # surface() while their tree was scan-excluded; the mtime cache then skips
+    # them, so reindex_file never clears the flag).
+    healed = 0
+    for prefix in swept_prefixes:
+        try:
+            rows = conn.execute(
+                "SELECT id, current_path FROM scry__doc "
+                "WHERE missing_since IS NOT NULL AND current_path LIKE ?",
+                (prefix + "/%",),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for r in rows:
+            if r[1] in visited:
+                conn.execute("UPDATE scry__doc SET missing_since = NULL WHERE id = ?", (r[0],))
+                healed += 1
+                pending += 1
     if pending:
         conn.commit()
-    return {"checked": checked, "changed": changed, "flagged_missing": flagged}
+    return {"checked": checked, "changed": changed, "flagged_missing": flagged, "healed": healed}

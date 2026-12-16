@@ -343,6 +343,74 @@ def get_scan_exclude_dirs(project_root: Path | None = None) -> frozenset[str]:
     return get_watch_exclude_dirs(project_root)
 
 
+def get_scan_exclude_subdir_names(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] scan_exclude_subdir_names from config.toml.
+
+    Bare directory *names* (not paths) that the scan walks (``surface()`` and
+    the periodic sweep) prune wherever they appear -- build output such as
+    ``build``, ``Library`` or ``worktrees`` that the built-in
+    ``EXCLUDED_DIRS`` does not cover.  Opt-in: empty when the key is absent,
+    so existing configs behave exactly as before.
+
+    Example::
+
+        [watch]
+        scan_exclude_subdir_names = ["build", "coverage", "Library"]
+    """
+    data = _load_config_toml(project_root)
+    names = data.get("watch", {}).get("scan_exclude_subdir_names", [])
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(str(n).strip("/") for n in names if isinstance(n, str) and n.strip("/"))
+
+
+def get_scan_project_dirs(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] scan_project_dirs from config.toml.
+
+    Directories (relative to the project root) whose immediate children are
+    independent sub-projects -- typically symlinks to sibling repos, e.g.
+    ``agent/projects``.  Each child is scanned as its own root: its own
+    ``.gitignore``/``.scryignore`` apply, the *parent* project's ignore rules
+    do not (a parent that gitignores ``agent/projects/`` would otherwise hide
+    every linked repo), directory symlinks at the child level are followed,
+    and files keep their apparent ``<dir>/<child>/...`` paths (never the
+    resolved real path), so a linked repo cannot create duplicate rows.
+    Dangling child symlinks are skipped.  Scan only: no watches are added.
+    Opt-in: empty when the key is absent.
+
+    Example::
+
+        [watch]
+        scan_project_dirs = ["agent/projects"]
+    """
+    data = _load_config_toml(project_root)
+    dirs = data.get("watch", {}).get("scan_project_dirs", [])
+    if not isinstance(dirs, list):
+        return frozenset()
+    return frozenset(str(d).strip("/") for d in dirs if isinstance(d, str) and d.strip("/"))
+
+
+def project_child_roots(project_root: Path, project_dirs: "frozenset[str]") -> list[str]:
+    """Relative paths of every walkable child under each scan_project_dirs entry.
+
+    Children are directories (symlinks to directories included).  Dangling
+    symlinks, files and dot-directories are skipped.  Sorted for determinism.
+    """
+    out: list[str] = []
+    for pd in sorted(project_dirs):
+        base = os.path.join(str(project_root), pd)
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith("."):
+                continue
+            if os.path.isdir(os.path.join(base, n)):
+                out.append(f"{pd}/{n}")
+    return out
+
+
 def get_watch_exclude_subdir_names(project_root: Path | None = None) -> frozenset[str]:
     """Read [watch] exclude_subdir_names list from config.toml.
 
