@@ -113,7 +113,10 @@ def _shm_has_other_openers(shm_path: Path) -> bool:
         return False
 
     my_pid = os.getpid()
-    shm_str = str(shm_path)
+    # /proc/<pid>/fd links are always fully resolved.  The DB path is often
+    # reached through a symlink (reflection: .scry -> agent/drivers/@local/scry),
+    # so compare the resolved path.
+    shm_str = os.path.realpath(str(shm_path))
 
     for pid_dir in proc.iterdir():
         try:

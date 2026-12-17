@@ -17,6 +17,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reader) on the old inode while the next daemon created a new one. Two
   wal-indexes over one WAL corrupt the DB and end in SIGBUS inside SQLite
   writes. All three sites now go through `_unlink_shm_if_unshared`.
+- `_shm_has_other_openers` compares the resolved path. `/proc/<pid>/fd` links
+  are always resolved, so a DB reached through a symlinked data directory
+  (reflection: `.scry -> agent/drivers/@local/scry`) never matched a holder and
+  the startup guard was a no-op there.
 
 ## [0.52.8] - 2026-12-17
 
