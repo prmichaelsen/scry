@@ -137,6 +137,31 @@ def _shm_has_other_openers(shm_path: Path) -> bool:
     return False
 
 
+def _unlink_shm_if_unshared(shm_path: Path) -> bool:
+    """Unlink the WAL-index *shm_path* only when no other process holds it.
+
+    SQLite keys the wal-index by path.  Unlinking it while another process
+    (a dispatcher write, a ``scry serve`` reader, an ad-hoc probe) still has
+    it mapped leaves that process on the old inode while the next opener
+    creates a new one: two wal-indexes over one WAL, which corrupts the DB
+    and ends in SIGBUS inside SQLite writes.  Returns True when the file was
+    removed or already absent, False when it was left in place.
+    """
+    try:
+        if _shm_has_other_openers(shm_path):
+            print(
+                f"[scry daemon] leaving {shm_path.name} in place: another "
+                "process has it open",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        shm_path.unlink(missing_ok=True)
+    except Exception:
+        return False
+    return True
+
+
 class _HeartbeatThread(threading.Thread):
     """Background thread that writes a heartbeat timestamp on a fixed interval.
 
@@ -263,11 +288,7 @@ class DaemonServer:
         # stop() already does this on graceful exit.  This call covers the
         # SIGKILL / crash / os._exit-before-stop path.
         shm_path = Path(str(self._db_path) + "-shm")
-        try:
-            if not _shm_has_other_openers(shm_path):
-                shm_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_shm_if_unshared(shm_path)
 
         # Open write connection EARLY — before migrations and catch-up scan.
         #
@@ -468,10 +489,7 @@ class DaemonServer:
         # present) is re-read on open; since we checkpointed above, it is
         # either empty or clean.
         shm_path = Path(str(self._db_path) + "-shm")
-        try:
-            shm_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_shm_if_unshared(shm_path)
 
         if self._server_sock is not None:
             try:
@@ -528,10 +546,7 @@ class DaemonServer:
 
         # Delete the stale SHM so the next open rebuilds it correctly.
         shm_path = Path(str(self._db_path) + "-shm")
-        try:
-            shm_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_shm_if_unshared(shm_path)
 
         # Reopen write connection — SQLite recreates the SHM.
         try:
