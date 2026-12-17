@@ -156,6 +156,26 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_SQLITE_FILE_SUFFIXES = (
+    ".db", ".sqlite", ".sqlite3",
+    ".db-shm", ".db-wal", ".db-journal",
+    ".sqlite-shm", ".sqlite-wal", ".sqlite-journal",
+    ".sqlite3-shm", ".sqlite3-wal", ".sqlite3-journal",
+)
+
+
+def is_sqlite_file(path: Path) -> bool:
+    """True for SQLite database files and their -shm/-wal/-journal sidecars.
+
+    These are never indexed, and never opened: closing ANY file descriptor on
+    a SQLite file releases every POSIX lock this process holds on it, so a
+    daemon that opens scry's own project.db-shm to sniff for binary content
+    drops its own SQLite locks, and the next opener truncates the wal-index
+    underneath it (SIGBUS).
+    """
+    return path.name.lower().endswith(_SQLITE_FILE_SUFFIXES)
+
+
 def _is_binary(path: Path) -> bool:
     try:
         with path.open("rb") as f:
@@ -765,6 +785,8 @@ def reindex_file(
             excludes this file.
     """
     rel_path = str(abs_path.relative_to(project_root))
+    if is_sqlite_file(abs_path):
+        return ParseResult()
     try:
         if abs_path.stat().st_size > MAX_INDEXABLE_FILE_BYTES:
             return ParseResult()
