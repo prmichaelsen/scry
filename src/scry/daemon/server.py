@@ -178,6 +178,19 @@ class _HeartbeatThread(threading.Thread):
         self._stop_event.set()
 
 
+def _enable_fatal_signal_log() -> bool:
+    """Dump thread stacks to stderr on fatal signals; return True if enabled.
+
+    faulthandler.enable() is idempotent.  It never raises into the daemon: a
+    stderr without a usable file descriptor leaves the diagnostic off.
+    """
+    try:
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+        return faulthandler.is_enabled()
+    except Exception:
+        return False
+
+
 class DaemonServer:
     """The scry daemon process.  Run via `scry serve-daemon`.
 
@@ -324,6 +337,11 @@ class DaemonServer:
         # Usage: kill -USR1 <daemon-pid>  — output appears in daemon log.
         # Added in v0.51.4 to diagnose steady-state CPU spikes.
         faulthandler.register(signal.SIGUSR1, all_threads=True)
+        # Fatal signals (SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL) kill the
+        # process with no Python-level handler and, without this, no line in
+        # daemon.log.  Enabling faulthandler writes the thread stacks to stderr
+        # (the daemon log) first, so a silent exit becomes attributable.
+        _enable_fatal_signal_log()
 
         # Start the accept loop in a background thread while the scan runs.
         self._serve_thread = threading.Thread(

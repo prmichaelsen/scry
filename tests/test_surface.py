@@ -1275,3 +1275,82 @@ def test_surface_resumes_after_hard_kill_mid_walk(tmp_path_factory, project_tree
     out = surface(conn2, project_root=project_tree, batch_size=5)
     assert out["files_skipped"] >= finished
     conn2.close()
+
+
+# ---------------------------------------------------------------------------
+# Swap-time daemon guard + stale sidecar quarantine (v0.52.8)
+# ---------------------------------------------------------------------------
+
+def test_rebuild_refuses_swap_when_daemon_appears_mid_build(tmp_path, project_tree, monkeypatch):
+    """A daemon that takes daemon.lock after the start guard blocks the swap.
+
+    Reflection 2026-12-17: a 14-minute rebuild passed its start guard, a client
+    respawned the daemon, and os.replace() then swapped project.db under it.
+    The old project.db-wal was replayed onto the new file.
+    """
+    from scry.service import surface as surface_mod
+    from scry.service.surface import RebuildAbortedError
+
+    db_path = tmp_path / "project.db"
+    live = _make_conn(db_path)
+    live.execute("PRAGMA journal_mode = WAL")
+    live.commit()
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+
+    calls = {"n": 0}
+
+    def fake_holder(root):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else " (pid 4242)"
+
+    monkeypatch.setattr(surface_mod, "_daemon_lock_holder", fake_holder)
+    try:
+        with pytest.raises(RebuildAbortedError, match="started during the rebuild"):
+            surface(live, project_root=project_tree, rebuild=True,
+                    _rebuild_db_path=db_path)
+    finally:
+        live.close()
+
+    assert calls["n"] == 2, "start guard and swap guard must both run"
+    assert (tmp_path / "project.db.new").exists(), "new DB is preserved for retry"
+    chk = sqlite3.connect(str(db_path))
+    n = chk.execute("SELECT COUNT(*) FROM scry__doc WHERE id='task.example~12345678'").fetchone()[0]
+    chk.close()
+    assert n == 0, "live project.db must not have been swapped"
+
+
+def test_rebuild_moves_old_wal_and_shm_aside_after_swap(tmp_path, project_tree):
+    """The old DB's -wal/-shm must not sit beside the swapped-in file."""
+    db_path = tmp_path / "project.db"
+    live = _make_conn(db_path)
+    _write(project_tree / "agent" / "tasks" / "ex.md", DOC_BLOCK)
+    live.close()
+    (tmp_path / "project.db-wal").write_bytes(b"OLD-WAL")
+    (tmp_path / "project.db-shm").write_bytes(b"OLD-SHM")
+
+    c = _make_conn(db_path)
+    try:
+        surface(c, project_root=project_tree, rebuild=True, _rebuild_db_path=db_path)
+    finally:
+        c.close()
+
+    wal = tmp_path / "project.db-wal"
+    assert not wal.exists() or wal.read_bytes() != b"OLD-WAL"
+    moved = sorted(p.name for p in tmp_path.iterdir() if ".stale-after-swap-" in p.name)
+    assert any(n.startswith("project.db-wal.stale-after-swap-") for n in moved)
+    assert any(n.startswith("project.db-shm.stale-after-swap-") for n in moved)
+
+
+def test_daemon_enables_fatal_signal_log():
+    """The daemon turns on faulthandler so fatal signals leave a log trace."""
+    import faulthandler
+    from scry.daemon.server import _enable_fatal_signal_log
+
+    was = faulthandler.is_enabled()
+    try:
+        faulthandler.disable()
+        assert _enable_fatal_signal_log() is True
+        assert faulthandler.is_enabled()
+    finally:
+        if not was:
+            faulthandler.disable()

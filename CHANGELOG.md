@@ -6,6 +6,25 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.8] - 2026-12-17
+
+### Fixed
+
+- `scry surface --rebuild` re-checks `daemon.lock` immediately before the
+  swap and refuses with `RebuildAbortedError` (keeping `project.db.new`) if a
+  daemon appeared while the rebuild ran. Previously only the start of the run
+  was guarded; a daemon respawned by any MCP client during a long rebuild had
+  its WAL replayed onto the swapped-in file and kept writing to the unlinked
+  inode.
+- After the swap, the old DB's `project.db-wal` / `project.db-shm` are moved
+  aside as `*.stale-after-swap-<ts>` so no reader replays old frames onto the
+  new file.
+
+### Added
+
+- The daemon enables `faulthandler`, so a fatal signal (SIGSEGV, SIGBUS,
+  SIGABRT) writes thread stacks to `daemon.log` instead of exiting silently.
+
 ## [0.52.7] - 2026-12-17
 
 ### Fixed
