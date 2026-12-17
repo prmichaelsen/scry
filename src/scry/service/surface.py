@@ -993,6 +993,42 @@ def _passive_checkpoint(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _daemon_lock_holder(root: Path) -> str | None:
+    """Return a description of the live daemon holding ``daemon.lock``, or None.
+
+    Non-blocking probe: tries LOCK_EX|LOCK_NB on the lock file.  A held lock
+    means a daemon owns the index.  Returns ``" (pid N)"`` (pid text may be
+    empty) when held, ``None`` when no daemon holds the lock or the lock file
+    is absent/unreadable.
+    """
+    import fcntl as _fcntl
+    from scry.daemon.client import get_daemon_lock_path as _get_lock_path
+
+    lock_path = _get_lock_path(root)
+    if not lock_path.exists():
+        return None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            return None
+        except BlockingIOError:
+            pid_text = ""
+            try:
+                pid_text = f" (pid {lock_path.read_text().strip()})"
+            except OSError:
+                pass
+            return pid_text or " "
+        except OSError:
+            return None
+    finally:
+        os.close(fd)
+
+
 def surface(
     conn: sqlite3.Connection,
     project_root: Path | None = None,
@@ -1073,33 +1109,13 @@ def surface(
         # process holds daemon.lock.  A one-shot rebuild that swaps in a fresh
         # DB severs the daemon from its index and leaves it writing to an
         # unlinked inode (the exact incident that produced a 6-doc live index).
-        import fcntl as _fcntl
-        from scry.daemon.client import get_daemon_lock_path as _get_lock_path
-        _lock_path = _get_lock_path(root)
-        if _lock_path.exists():
-            try:
-                _lfd = os.open(str(_lock_path), os.O_RDONLY)
-                try:
-                    _fcntl.flock(_lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                    # Acquired → no live daemon; release and proceed.
-                    _fcntl.flock(_lfd, _fcntl.LOCK_UN)
-                except BlockingIOError:
-                    _pid_text = ""
-                    try:
-                        _pid_text = f" (pid {_lock_path.read_text().strip()})"
-                    except OSError:
-                        pass
-                    raise RuntimeError(
-                        f"scry daemon is running{_pid_text} and owns the index. "
-                        "Stop the daemon first (`scry daemon stop`) or route "
-                        "this rebuild through the daemon (`scry surface`)."
-                    )
-                finally:
-                    os.close(_lfd)
-            except RuntimeError:
-                raise
-            except OSError:
-                pass  # lock file unreadable — proceed cautiously
+        _holder = _daemon_lock_holder(root)
+        if _holder is not None:
+            raise RuntimeError(
+                f"scry daemon is running{_holder} and owns the index. "
+                "Stop the daemon first (`scry daemon stop`) or route "
+                "this rebuild through the daemon (`scry surface`)."
+            )
 
     if rebuild:
         from scry.config import get_db_path as _get_db_path
@@ -1515,6 +1531,24 @@ def surface(
                             f"New DB preserved at: {_new_db_path}"
                         )
 
+                # Swap-time daemon guard.  The start-of-run guard above can pass
+                # and a daemon can still appear during a rebuild that takes many
+                # minutes (any MCP client respawns one on demand).  os.replace()
+                # swaps only project.db; the project.db-wal / project.db-shm
+                # beside it belong to the OLD file and are keyed by path, so a
+                # daemon alive at swap time replays the old WAL onto the new DB
+                # and keeps writing into the unlinked inode.  Refuse the swap and
+                # keep project.db.new for a retry with the daemon stopped.
+                _late_holder = _daemon_lock_holder(root)
+                if _late_holder is not None:
+                    raise RebuildAbortedError(
+                        f"a scry daemon{_late_holder} started during the rebuild "
+                        "and owns the index; refusing to swap project.db under "
+                        "it (its WAL would be replayed onto the new file).  "
+                        "Run `scry daemon stop`, then re-run the rebuild or "
+                        f"swap by hand.  New DB preserved at: {_new_db_path}"
+                    )
+
                 # Preserve old DB as a dated copy before the atomic swap so
                 # it can be recovered if the new DB proves problematic.
                 # Only when the old DB actually exists (first-time builds
@@ -1534,6 +1568,21 @@ def surface(
 
                 # Atomic swap: project.db.new → project.db.
                 os.replace(str(_new_db_path), str(_db_path))
+                # The old DB's WAL/SHM are path-keyed and now sit beside the new
+                # file.  Move them aside so no reader replays old frames onto
+                # the new DB.  Processes that already hold them keep their
+                # inodes; new openers create fresh sidecars.
+                _stale_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+                for _sfx in ("-wal", "-shm"):
+                    _side = _db_path.parent / (_db_path.name + _sfx)
+                    if _side.exists():
+                        try:
+                            os.replace(
+                                str(_side),
+                                str(_db_path.parent / f"{_db_path.name}{_sfx}.stale-after-swap-{_stale_ts}"),
+                            )
+                        except OSError:
+                            pass
                 # Signal the MCP server that the DB was replaced.
                 try:
                     _flag_path.touch()
