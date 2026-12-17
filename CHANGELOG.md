@@ -6,6 +6,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.9] - 2026-12-17
+
+### Fixed
+
+- The daemon no longer unlinks the WAL-index (`project.db-shm`) while another
+  process has it open. Startup already checked; `stop()` and the
+  write-connection reconnect removed it unconditionally, so a daemon restart
+  left any process with a mapped wal-index (a dispatcher write, a `scry serve`
+  reader) on the old inode while the next daemon created a new one. Two
+  wal-indexes over one WAL corrupt the DB and end in SIGBUS inside SQLite
+  writes. All three sites now go through `_unlink_shm_if_unshared`.
+
 ## [0.52.8] - 2026-12-17
 
 ### Fixed

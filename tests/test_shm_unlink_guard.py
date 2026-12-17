@@ -1,0 +1,67 @@
+# <!-- @scry.entry
+# id: code.test-shm-unlink-guard~bb521cda
+# kind: code
+# status: active
+# weight: 0.6
+# tags: ["topic:scry", "scry", "topic:daemon", "daemon", "topic:wal", "wal", "shm", "sigbus"]
+# summary: >
+#   Tests that the scry daemon unlinks the WAL-index (-shm) only when no other process holds it,
+#   at startup, at stop() and on write-connection reconnect. Also: shm unlink guard,
+#   _unlink_shm_if_unshared, wal-index cross-wired, daemon restart corrupts project.db.
+# rationale: Unconditional shm unlinks under live openers split the wal-index and end in SIGBUS.
+# applies: changing daemon stop or startup, touching -shm handling, debugging Bus error in the daemon
+# seeded_questions:
+#   - "does the daemon delete project.db-shm while another process has it open"
+# @scry.entry.end -->
+"""The daemon must not unlink the wal-index while another process holds it."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from scry.daemon import server as srv
+
+
+def test_unshared_shm_is_unlinked(tmp_path: Path) -> None:
+    shm = tmp_path / "project.db-shm"
+    shm.write_bytes(b"\0" * 32768)
+    assert srv._unlink_shm_if_unshared(shm) is True
+    assert not shm.exists()
+
+
+def test_absent_shm_is_fine(tmp_path: Path) -> None:
+    assert srv._unlink_shm_if_unshared(tmp_path / "project.db-shm") is True
+
+
+def test_shm_held_by_another_process_is_left_in_place(tmp_path: Path) -> None:
+    shm = tmp_path / "project.db-shm"
+    shm.write_bytes(b"\0" * 32768)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys,time;f=open(sys.argv[1],'rb');print('up',flush=True);time.sleep(30)",
+            str(shm),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "up"
+        assert srv._unlink_shm_if_unshared(shm) is False
+        assert shm.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+    deadline = time.time() + 5
+    while time.time() < deadline and srv._shm_has_other_openers(shm):
+        time.sleep(0.05)
+    assert srv._unlink_shm_if_unshared(shm) is True
+    assert not shm.exists()
+
+
+def test_no_unconditional_shm_unlink_remains() -> None:
+    src = Path(srv.__file__).read_text()
+    assert src.count("shm_path.unlink(") == 1  # only inside the guarded helper
