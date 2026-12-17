@@ -10,6 +10,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The daemon no longer opens SQLite files. `reindex_file` skips `*.db`, `*.sqlite*`
+  and their `-shm`/`-wal`/`-journal` sidecars before any read. Reflection's
+  `.scry` is a symlink into a non-dot directory the daemon watches, so each
+  write to `project.db-shm` reached `_is_binary`, which opened and closed the
+  file. Closing any descriptor on a SQLite file releases all of the process's
+  POSIX locks on it; the next opener then truncated the wal-index to 3 bytes
+  under the daemon (SIGBUS in a SQLite write, repeated every few minutes).
 - The daemon no longer unlinks the WAL-index (`project.db-shm`) while another
   process has it open. Startup already checked; `stop()` and the
   write-connection reconnect removed it unconditionally, so a daemon restart

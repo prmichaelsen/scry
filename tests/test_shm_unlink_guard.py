@@ -93,3 +93,30 @@ def test_holder_found_through_a_symlinked_data_dir(tmp_path: Path) -> None:
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_reindex_never_opens_sqlite_files(tmp_path: Path, monkeypatch) -> None:
+    """Opening scry's own -shm/-wal drops the daemon's POSIX locks (SIGBUS)."""
+    import sqlite3
+
+    from scry.service import surface
+
+    opened: list[str] = []
+    real_open = Path.open
+
+    def spy(self, *a, **kw):
+        opened.append(self.name)
+        return real_open(self, *a, **kw)
+
+    conn = sqlite3.connect(":memory:")
+    names = ("project.db-shm", "project.db-wal", "x.db-journal", "a.sqlite", "b.db")
+    for name in names:
+        (tmp_path / name).write_bytes(b"\0" * 64)
+    monkeypatch.setattr(Path, "open", spy)
+    for name in names:
+        f = tmp_path / name
+        res = surface.reindex_file(conn, f, tmp_path)
+        assert res is not None
+    assert opened == []
+    assert surface.is_sqlite_file(tmp_path / "project.db-shm")
+    assert not surface.is_sqlite_file(tmp_path / "notes.md")
