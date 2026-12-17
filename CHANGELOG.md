@@ -6,6 +6,23 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.7] - 2026-12-17
+
+### Fixed
+
+- A file deleted and recreated at once (a tool rewriting tracked files, a
+  branch switch) could leave its docs flagged `missing_since` while the file
+  was on disk, with no later event to clear the flag.  Two causes:
+  the watcher's debounced delete was queued without checking that the path
+  was still absent (the modify path already checked), and `upsert_doc()`
+  returned early for an unchanged marker even when the doc was flagged
+  missing, so the re-index never cleared the flag or restored the edges the
+  deletion handler had dropped.  The watcher now drops a delete whose file
+  exists (at enqueue and again at run time), and an unchanged but flagged doc
+  goes through the full upsert.  A genuine deletion still flags the doc.
+  Rows already flagged heal on the next full `surface()` pass (daemon start
+  or overflow rescan) or by calling `scry_surface`; no file edit is needed.
+
 ## [0.52.6] - 2026-12-16
 
 ### Added

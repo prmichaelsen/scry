@@ -425,11 +425,20 @@ def upsert_doc(
     """
     h = content_hash(marker.raw_body)
     row = conn.execute(
-        "SELECT content_hash, current_path FROM scry__doc WHERE id = ?", (marker.id,)
+        "SELECT content_hash, current_path, missing_since FROM scry__doc WHERE id = ?",
+        (marker.id,),
     ).fetchone()
     ephemeral = _is_ephemeral(rel_path)
 
-    if row is not None and row["content_hash"] == h and row["current_path"] == rel_path:
+    # Unchanged marker at the same path is a no-op, unless the doc is flagged
+    # missing: handle_file_deletion also dropped its edges, so the full upsert
+    # below must run to clear the flag and re-sync them.
+    if (
+        row is not None
+        and row["content_hash"] == h
+        and row["current_path"] == rel_path
+        and row["missing_since"] is None
+    ):
         return None
 
     summary = marker.summary or ""
