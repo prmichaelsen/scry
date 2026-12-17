@@ -41,6 +41,38 @@ def get_db_path(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "data" / "project.db"
 
 
+def scry_data_dir_real(project_root: Path | None = None) -> str:
+    """Fully resolved path of the scry data dir (project.db and its sidecars).
+
+    ``.scry`` is often a symlink (reflection: ``.scry`` -> ``agent/drivers/@local/scry``),
+    so the literal path and the real path differ; compare real paths.
+    """
+    return os.path.realpath(str(get_scry_dir(project_root) / "data"))
+
+
+def is_scry_own_db_file(path: "Path | str", data_dir_real: str | None = None) -> bool:
+    """True if ``path`` is the live index DB, a sidecar or a copy of it.
+
+    The daemon holds SQLite connections on ``project.db`` / ``-wal`` / ``-shm``.
+    POSIX drops ALL of a process's fcntl locks on a file when the process closes
+    ANY descriptor for it, so a plain ``open()+close()`` of one of these files
+    (an indexer sniffing for binary content, a body read) silently drops the
+    daemon's SQLite DMS lock; the next opener then truncates ``-shm`` and the
+    daemon dies with SIGBUS.  Nothing in the indexer may open these files.
+
+    Matches by file name (``project.db*``, wherever it sits) or by real path
+    under the resolved scry data dir (any name, symlinked or not).
+    """
+    name = os.path.basename(str(path))
+    if name == "project.db" or name.startswith("project.db-") or name.startswith("project.db."):
+        return True
+    if data_dir_real:
+        real = os.path.realpath(str(path))
+        if real == data_dir_real or real.startswith(data_dir_real + os.sep):
+            return True
+    return False
+
+
 def get_lock_path(project_root: Path | None = None) -> Path:
     return get_scry_dir(project_root) / "runtime" / "lock"
 
