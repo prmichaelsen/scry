@@ -1024,7 +1024,15 @@ class ScryWatcher:
             self._write_queue.put((1, next(self._write_seq), ("modify", abs_path)))
 
     def _enqueue_delete(self, abs_path: str) -> None:
-        """Post-debounce: enqueue a delete event."""
+        """Post-debounce: enqueue a delete event.
+
+        Like ``_enqueue_modify``, re-checks the disk: a delete followed at once
+        by a recreate (rewrite tools, ``git checkout``) leaves the file present
+        when the debounce fires, and flagging it missing would be wrong.  The
+        recreate's own modify event re-indexes it.
+        """
+        if Path(abs_path).is_file():
+            return
         self._write_queue.put((1, next(self._write_seq), ("delete", abs_path)))
 
     def _schedule_rescan(self, reason: str = "") -> None:
@@ -1208,6 +1216,9 @@ class ScryWatcher:
                             if result.docs:
                                 self._write_index_heartbeat()
                     elif kind == "delete":
+                        if Path(path_str).is_file():
+                            # Recreated while the delete sat in the queue.
+                            continue
                         try:
                             rel = str(Path(path_str).relative_to(self.project_root))
                             handle_file_deletion(conn, rel)
