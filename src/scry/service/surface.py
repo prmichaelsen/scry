@@ -39,6 +39,8 @@ from scry.config import (
     get_link_fix_config,
     get_marker_scopes,
     get_project_root,
+    is_scry_own_db_file,
+    scry_data_dir_real,
     get_scan_exclude_dirs,
     get_scan_exclude_subdir_names,
     get_scan_project_dirs,
@@ -157,6 +159,8 @@ def _now() -> str:
 
 
 def _is_binary(path: Path) -> bool:
+    if is_scry_own_db_file(path):
+        return True  # never open the live DB / sidecars (drops SQLite locks)
     try:
         with path.open("rb") as f:
             chunk = f.read(BINARY_SNIFF_BYTES)
@@ -765,6 +769,10 @@ def reindex_file(
             excludes this file.
     """
     rel_path = str(abs_path.relative_to(project_root))
+    # Never open the live index DB or its sidecars: a plain open()+close()
+    # drops this process's SQLite locks on the file (see is_scry_own_db_file).
+    if is_scry_own_db_file(abs_path, scry_data_dir_real(project_root)):
+        return ParseResult()
     try:
         if abs_path.stat().st_size > MAX_INDEXABLE_FILE_BYTES:
             return ParseResult()

@@ -152,6 +152,8 @@ from scry.config import (
     get_periodic_rescan_s,
     get_project_root,
     get_watch_exclude_dirs,
+    is_scry_own_db_file,
+    scry_data_dir_real,
     get_watch_exclude_filenames,
     get_watch_exclude_subdir_names,
     get_watch_track_tree_dirs,
@@ -321,6 +323,10 @@ class _Handler(FileSystemEventHandler):
             return True  # outside project root — exclude
         # Exclude by directory component name or leading-dot prefix.
         if any(p in EXCLUDED_DIRS or p.startswith(".") for p in rel.parts):
+            return True
+        # Never react to the index's own DB or sidecars, whatever the path to
+        # them looks like (a symlinked .scry has no dot part in its real path).
+        if is_scry_own_db_file(path, self.watcher._own_data_dir):
             return True
         # Exclude by filename — high-frequency operational files configured
         # via [watch] exclude_filenames in config.toml.  These never carry
@@ -498,6 +504,7 @@ class ScryWatcher:
         # scan still picks up changes via mtime comparison on every rescan, so
         # markers in excluded directories are indexed with higher latency but
         # never permanently missed.  None → load from config.
+        self._own_data_dir: str = scry_data_dir_real(self.project_root)
         if exclude_dirs is None:
             self._exclude_dirs: frozenset = get_watch_exclude_dirs(self.project_root)
         else:

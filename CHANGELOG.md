@@ -6,6 +6,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.10] - 2026-12-17
+
+### Fixed
+
+- The indexer and watcher never open the live index DB or its sidecars. The
+  daemon watched its own data directory when `.scry` is a symlink (reflection:
+  `.scry -> agent/drivers/@local/scry`, no dot part in the real path), got
+  `IN_CLOSE_WRITE` for `project.db-shm`, and `reindex_file` -> `_is_binary`
+  opened and closed it. POSIX drops every fcntl lock a process holds on a file
+  when it closes any descriptor for it, so the daemon lost its SQLite DMS lock;
+  the next process to open the DB truncated `-shm` to 3 bytes and the daemon
+  died with SIGBUS in a write. `is_scry_own_db_file` (name `project.db*` or
+  real path under the resolved data dir) now short-circuits
+  `_Handler._excluded`, `reindex_file` and `_is_binary`.
+
 ## [0.52.9] - 2026-12-17
 
 ### Fixed
