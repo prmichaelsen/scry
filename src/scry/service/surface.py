@@ -824,6 +824,8 @@ def reindex_file(
             old_path = upsert_doc(conn, d, rel_path, project_root=project_root)
             if old_path is not None:
                 moved_doc_ids.append(d.id)
+        # The file may no longer hold an id it held before.
+        _retire_unlisted_docs(conn, rel_path, {d.id for d in parsed.docs})
 
     # The first doc in the file owns anchors and binds (when entries are indexed).
     first_doc_id: str | None = (
@@ -946,6 +948,53 @@ def reindex_file(
 # ---------------------------------------------------------------------------
 # File/subtree deletion handlers
 # ---------------------------------------------------------------------------
+
+def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
+    """Entry ids currently in the file, or None when it is not parseable text.
+
+    Applies the same guards as reindex_file (SQLite files, the live index,
+    oversize and binary files are never opened).
+    """
+    try:
+        if is_sqlite_file(abs_path) or is_scry_own_db_file(
+            abs_path, scry_data_dir_real(project_root)
+        ):
+            return None
+        if abs_path.stat().st_size > MAX_INDEXABLE_FILE_BYTES or _is_binary(abs_path):
+            return None
+        content = abs_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return {d.id for d in parse_markers(content).docs}
+
+
+def _retire_unlisted_docs(
+    conn: sqlite3.Connection, rel_path: str, keep_ids: "set[str]"
+) -> list[str]:
+    """Flag missing the live docs at ``rel_path`` whose id is not in ``keep_ids``.
+
+    The file still exists but no longer holds these ids (an id was replaced,
+    or the entry block was removed).  Mirrors handle_file_deletion for the
+    affected docs only: soft-delete the doc row, hard-delete the anchors,
+    binds and edges it owned.  Returns the retired ids.
+    """
+    rows = conn.execute(
+        "SELECT id FROM scry__doc WHERE current_path = ? AND missing_since IS NULL",
+        (rel_path,),
+    ).fetchall()
+    stale = [r["id"] for r in rows if r["id"] not in keep_ids]
+    if not stale:
+        return []
+    now = _now()
+    for doc_id in stale:
+        conn.execute(
+            "UPDATE scry__doc SET missing_since = ? WHERE id = ?", (now, doc_id)
+        )
+        conn.execute("DELETE FROM scry__anchor WHERE doc_id = ?", (doc_id,))
+        conn.execute("DELETE FROM scry__bind WHERE source_doc_id = ?", (doc_id,))
+        conn.execute("DELETE FROM scry__rel WHERE from_id = ?", (doc_id,))
+    return stale
+
 
 def handle_file_deletion(conn: sqlite3.Connection, rel_path: str) -> None:
     """Soft-delete docs; hard-delete anchors/binds/relationships/file for a removed file."""
@@ -1357,6 +1406,25 @@ def surface(
                 (path, path + "/%"),
             ).fetchall()
 
+        # Paths on disk whose rows need a look at the file: a row flagged
+        # missing (maybe wrongly), or several live rows (maybe one is an id
+        # the file no longer holds).  Unchanged files are mtime-skipped, so
+        # reindex_file does not see them.
+        _live_by_path: dict[str, int] = {}
+        for r in candidate_rows:
+            if r["current_path"] and r["missing_since"] is None:
+                _live_by_path[r["current_path"]] = _live_by_path.get(r["current_path"], 0) + 1
+        _flagged_paths = {
+            r["current_path"] for r in candidate_rows if r["missing_since"] is not None
+        }
+        _ids_in_file: dict[str, "set[str] | None"] = {}
+
+        def _ids_for(cp: str) -> "set[str] | None":
+            if cp not in _ids_in_file:
+                needs = cp in _flagged_paths or _live_by_path.get(cp, 0) > 1
+                _ids_in_file[cp] = _file_doc_ids(root / cp, root) if needs else None
+            return _ids_in_file[cp]
+
         for r in candidate_rows:
             cp = r["current_path"]
             if cp and cp not in visited_paths:
@@ -1365,10 +1433,19 @@ def surface(
                     (_now(), r["id"]),
                 )
                 flagged.append({"table": "scry__doc", "id": r["id"], "path": cp})
-            elif cp and r["missing_since"] is not None:
-                # File is on disk and was walked: clear a stale missing flag
-                # (set while its tree was scan-excluded; unchanged files are
-                # mtime-skipped so reindex_file never clears it).
+                continue
+            if not cp:
+                continue
+            ids = _ids_for(cp)
+            if ids is not None and r["id"] not in ids:
+                # The file is on disk but no longer holds this id.
+                if r["missing_since"] is None:
+                    _retire_unlisted_docs(_wconn, cp, ids)
+                    flagged.append({"table": "scry__doc", "id": r["id"], "path": cp})
+            elif r["missing_since"] is not None:
+                # File is on disk, was walked and holds this id: clear a stale
+                # missing flag (set while its tree was scan-excluded; unchanged
+                # files are mtime-skipped so reindex_file never clears it).
                 _wconn.execute(
                     "UPDATE scry__doc SET missing_since = NULL WHERE id = ?",
                     (r["id"],),
