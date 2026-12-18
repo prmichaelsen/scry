@@ -6,6 +6,22 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.11] - 2026-12-18
+
+### Fixed
+
+- A file whose `@scry.entry` id was replaced (for example a `~PENDING`
+  placeholder swapped for a minted id) kept the old id's `scry__doc` row live
+  with `missing_since` NULL. `reindex_file` upserted the ids now in the file
+  but never looked at the rows already at that path. It now flags the other
+  live rows at the path missing and drops their anchors, binds and edges (the
+  same treatment `handle_file_deletion` gives a removed file). `surface()` did
+  the same blind spot twice over: its sweep only flagged rows whose path was
+  not walked, and its "clear stale missing flag" branch would have revived
+  a retired row. The sweep now parses the file of any path that has a flagged
+  row or more than one live row and flags exactly the ids the file does not
+  hold, so a database written by an older scry heals on the next `surface`.
+
 ## [0.52.10] - 2026-12-17
 
 ### Fixed
