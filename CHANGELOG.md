@@ -6,6 +6,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.52.12] - 2026-12-19
+
+### Fixed
+
+- A marked file written into a directory created after the daemon started could
+  stay unindexed indefinitely. The inotify observer watched a new directory only
+  after reading its create event, so a file written in between raised no event,
+  and the periodic sweep walked only `exclude_dirs` paths and track trees, never
+  the watched ones. The observer now lists a new directory after watching it and
+  reports the files it finds, and the periodic sweep also walks every top-level
+  directory the watcher covers (a root nested under another root is walked once).
+
 ## [0.52.11] - 2026-12-18
 
 ### Fixed
