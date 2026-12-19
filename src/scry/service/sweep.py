@@ -123,6 +123,12 @@ def sweep(
     # files, parent's ignore rules not consulted); the container itself is
     # never walked as a plain tree.
     tops = sorted((set(r.strip("/") for r in roots) - project_dirs) | set(child_roots))
+    # A root inside another root is walked with its parent; walking it again
+    # would stat every file twice.
+    tops = [
+        t for t in tops
+        if t in child_roots or not any(o != t and o and t.startswith(o + "/") for o in tops)
+    ]
     child_set = set(child_roots)
     for top in tops:
         if not top or _is_scan_excluded(top):

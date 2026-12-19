@@ -334,13 +334,58 @@ class SingleFdInotifyObserver:
             pass
 
     def _add_new_subdir_watch(self, dir_path: str, handler: Any, iwatch: _IWatch) -> None:
-        """Called from reader thread when a new dir is created under a recursive watch."""
+        """Called from reader thread when a new dir is created under a recursive watch.
+
+        The kernel reports a directory's creation before this thread has
+        added a watch on it, so anything written into it (or into a
+        subdirectory of it) in between produces no event.  After the watch is
+        in place the directory is therefore listed, and every file already
+        there is reported to the handler as created.  Each directory's watch
+        is added before that directory is listed, so a file cannot slip
+        between the two.
+        """
         wd = self._add_wd(dir_path, handler, recursive_root=True, iwatch=iwatch)
-        if wd >= 0:
-            with iwatch.lock:
-                iwatch.wds.append(wd)
-            # Also walk any subdirs created before we could add the watch.
-            self._walk_and_add(dir_path, handler, iwatch)
+        if wd < 0:
+            return
+        with iwatch.lock:
+            iwatch.wds.append(wd)
+        self._walk_new_dir(dir_path, handler, iwatch)
+
+    def _walk_new_dir(self, root: str, handler: Any, iwatch: _IWatch) -> None:
+        """Watch every subdirectory under root and report the files found."""
+        excluded = getattr(handler, "_excluded", None)
+
+        def _skip(path: str) -> bool:
+            if excluded is None:
+                return False
+            try:
+                return bool(excluded(path))
+            except Exception:
+                return False
+
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                kept = []
+                for d in dirnames:
+                    sub = os.path.join(dirpath, d)
+                    if d.startswith(".") or _skip(sub):
+                        continue
+                    kept.append(d)
+                    wd = self._add_wd(sub, handler, recursive_root=True, iwatch=iwatch)
+                    if wd >= 0:
+                        with iwatch.lock:
+                            iwatch.wds.append(wd)
+                dirnames[:] = kept
+                # Listing happens in os.walk before the watches on `kept` are
+                # added, but those directories are walked after this point, so
+                # their own listing comes after their watch.
+                for f in filenames:
+                    try:
+                        handler.on_created(_FileEvent(os.path.join(dirpath, f), is_directory=False))
+                    except Exception:
+                        pass
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # Reader thread

@@ -1152,6 +1152,27 @@ class ScryWatcher:
             self._schedule_rescan("periodic rescan (exclude_dirs coverage)")
         self._start_periodic_rescan()  # re-arm
 
+    def _sweep_roots(self) -> set[str]:
+        """Roots the periodic sweep walks, relative to the project root.
+
+        The paths inotify does not watch (``exclude_dirs``, the track trees)
+        plus every top-level directory that is watched.  The second group is
+        the safety net for a file whose event was lost: a file created in a
+        directory before its watch existed, or dropped from a full queue,
+        is found by mtime within one interval instead of waiting for the
+        next restart.  The sweep stats each file once, so walking the watched
+        trees as well costs a fraction of a second on a 7k-file tree.
+        """
+        roots: set[str] = set(self._exclude_dirs | self._track_tree_dirs)
+        try:
+            for d in self.project_root.iterdir():
+                if d.name.startswith(".") or not d.is_dir() or d.is_symlink():
+                    continue
+                roots.add(d.name)
+        except OSError:
+            pass
+        return roots
+
     def _schedule_sweep(self) -> None:
         """Enqueue a periodic stat-sweep (priority 0, shares the rescan guard).
 
@@ -1243,7 +1264,7 @@ class ScryWatcher:
                             _res = _sweep(
                                 conn,
                                 self.project_root,
-                                self._exclude_dirs | self._track_tree_dirs,
+                                self._sweep_roots(),
                             )
                             print(
                                 f"[scry watcher] sweep complete: "
