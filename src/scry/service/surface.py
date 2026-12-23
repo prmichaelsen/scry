@@ -47,6 +47,7 @@ from scry.config import (
     project_child_roots,
     get_watch_exclude_dirs,
     get_watch_exclude_filenames,
+    get_watch_track_tree_dirs,
 )
 from scry.domain.markers import (
     AnchorMarker,
@@ -56,6 +57,7 @@ from scry.domain.markers import (
     content_hash,
     parse_markers,
 )
+from scry.service.ignore import IgnoreRules
 
 # ---------------------------------------------------------------------------
 # scry__file exclusions
@@ -189,62 +191,6 @@ def _is_binary(path: Path) -> bool:
     return b"\x00" in chunk
 
 
-def _load_gitignore_spec(dirpath: Path) -> "Any | None":
-    gi = dirpath / ".gitignore"
-    if not gi.is_file():
-        return None
-    try:
-        import pathspec
-        return pathspec.PathSpec.from_lines("gitwildmatch", gi.read_text(errors="replace").splitlines())
-    except ImportError:
-        return None
-    except Exception:
-        return None
-
-
-def _load_scryignore_spec(dirpath: Path) -> "Any | None":
-    """Load a .scryignore file using the same gitwildmatch syntax as .gitignore."""
-    si = dirpath / ".scryignore"
-    if not si.is_file():
-        return None
-    try:
-        import pathspec
-        return pathspec.PathSpec.from_lines("gitwildmatch", si.read_text(errors="replace").splitlines())
-    except ImportError:
-        return None
-    except Exception:
-        return None
-
-
-def _is_gitignored(path: Path, gitignore_specs: "dict[Path, Any]") -> bool:
-    real_path = path.resolve()
-    for real_dir, spec in gitignore_specs.items():
-        if spec is None:
-            continue
-        try:
-            rel = real_path.relative_to(real_dir)
-        except ValueError:
-            continue
-        if spec.match_file(str(rel)):
-            return True
-    return False
-
-
-def _is_scryignored(path: Path, scryignore_specs: "dict[Path, Any]") -> bool:
-    """Return True if path matches any .scryignore spec in the ancestor chain."""
-    real_path = path.resolve()
-    for real_dir, spec in scryignore_specs.items():
-        if spec is None:
-            continue
-        try:
-            rel = real_path.relative_to(real_dir)
-        except ValueError:
-            continue
-        if spec.match_file(str(rel)):
-            return True
-    return False
-
-
 def _matches_scope_globs(rel_path: str, globs: ScopeGlobs) -> bool:
     """Return True if rel_path is in scope: matches at least one include and no exclude."""
     try:
@@ -266,6 +212,7 @@ def _walk_project(
     root: Path,
     exclude_dirs: "frozenset[str] | None" = None,
     exclude_names: "frozenset[str] | None" = None,
+    opt_in: Iterable[str] = (),
 ) -> Iterable[Path]:
     """Walk project tree following symlinks, with .gitignore and .scryignore filtering.
 
@@ -283,10 +230,15 @@ def _walk_project(
             ``EXCLUDED_DIRS`` and gitignore filtering).
         exclude_names: Optional bare directory names pruned at any depth, in
             addition to ``EXCLUDED_DIRS`` (``[watch] scan_exclude_subdir_names``).
+        opt_in: Directories (relative to *root*) that ignore files above them
+            do not hide (``[watch] watch_track_tree_dirs``).
     """
     visited: set[Path] = set()
-    gitignore_specs: dict[Path, Any] = {}
-    scryignore_specs: dict[Path, Any] = {}
+    # A symlinked directory whose target is outside the tree is its own ignore
+    # root: only the ignore files at and below the target apply to it.
+    root_real = root.resolve()
+    rules_by_base: dict[Path, IgnoreRules] = {}
+    base_of: dict[str, Path] = {}
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         dp = Path(dirpath)
@@ -315,13 +267,15 @@ def _walk_project(
                 dirnames[:] = []
                 continue
 
-        spec = _load_gitignore_spec(dp)
-        if spec is not None:
-            gitignore_specs[real] = spec
-
-        scry_spec = _load_scryignore_spec(dp)
-        if scry_spec is not None:
-            scryignore_specs[real] = scry_spec
+        base = base_of.pop(dirpath, root_real)
+        if not real.is_relative_to(base):
+            base = root_real if real.is_relative_to(root_real) else real
+        rules = rules_by_base.get(base)
+        if rules is None:
+            rules = rules_by_base[base] = IgnoreRules(
+                base, opt_in if base == root_real else ()
+            )
+        prefix = "" if real == base else real.relative_to(base).as_posix() + "/"
 
         dirnames[:] = [
             d for d in dirnames
@@ -339,19 +293,15 @@ def _walk_project(
             )
             and (
                 (dp / d).is_symlink()
-                or (
-                    not _is_gitignored(dp / d, gitignore_specs)
-                    and not _is_scryignored(dp / d, scryignore_specs)
-                )
+                or not rules.prune(prefix + d)
             )
         ]
+        for d in dirnames:
+            base_of[os.path.join(dirpath, d)] = base
 
         for fn in filenames:
             fp = dp / fn
-            if (
-                not _is_gitignored(fp, gitignore_specs)
-                and not _is_scryignored(fp, scryignore_specs)
-            ):
+            if not rules.ignored(prefix + fn):
                 yield fp
 
 
@@ -1252,6 +1202,7 @@ def surface(
                 # scan_project_dirs trees are walked child-by-child below.
                 exclude_dirs=_walk_exclude_dirs | _proj_dirs,
                 exclude_names=_scan_names,
+                opt_in=get_watch_track_tree_dirs(root),
             )
             if _proj_dirs:
                 # Each child of a scan_project_dirs entry is its own project
@@ -1284,6 +1235,11 @@ def surface(
             files_iter = _walk_project(
                 abs_scope,
                 exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
+                opt_in=[
+                    t[len(scope_rel) + 1:]
+                    for t in get_watch_track_tree_dirs(root)
+                    if t.startswith(scope_rel + "/")
+                ],
             )
 
         # Load mtime cache from _wconn so Option A mtime-skip is preserved

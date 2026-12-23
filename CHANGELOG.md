@@ -6,6 +6,33 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The scan, the periodic sweep and the watcher now share one
+  `.gitignore`/`.scryignore` matcher (`scry.service.ignore`) that follows git's
+  rules. Before, they could disagree, so a file could be indexed once and then
+  never updated. What the scan indexes changes in these cases: a file under an
+  ignored directory can no longer be re-included (`foo/` + `!foo/keep.md`; use
+  `foo/*` + `!foo/keep.md`), whitelist files (`*`, `!*/`, `!*.md`) now work in
+  subdirectories, and a nested ignore file can override its parent's.
+
+### Fixed
+
+- The scan and the periodic sweep skipped a `watch_track_tree_dirs` tree that
+  the project's `.gitignore` covers, and a full scan flagged its live-indexed
+  docs missing. Such a tree is now its own ignore root in the scan, the sweep
+  and the watcher: only ignore files inside it apply.
+  `scan_exclude_dirs` still excludes it from the scan and the sweep.
+- The watcher drops events for ignored files. `scan_project_dirs` children stay
+  live when the parent project ignores them,
+  and deletes of indexed files are handled even if the file is ignored now.
+- Editing a `.gitignore` or `.scryignore` schedules one rescan, so files the
+  new rules allow are indexed and their directories watched.
+- Debounced events use one thread per event kind instead of one timer thread
+  per path. The thread is replaced if it fails to start or dies, and shutdown
+  waits at most 2 s for it.
+- A new ignored directory no longer takes inotify watches.
+
 ## [0.52.12] - 2026-12-19
 
 ### Fixed

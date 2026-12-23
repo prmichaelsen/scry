@@ -344,6 +344,8 @@ class SingleFdInotifyObserver:
         is added before that directory is listed, so a file cannot slip
         between the two.
         """
+        if self._skip_dir(handler, dir_path):
+            return
         wd = self._add_wd(dir_path, handler, recursive_root=True, iwatch=iwatch)
         if wd < 0:
             return
@@ -351,24 +353,54 @@ class SingleFdInotifyObserver:
             iwatch.wds.append(wd)
         self._walk_new_dir(dir_path, handler, iwatch)
 
+    @staticmethod
+    def _skip_dir(handler: Any, path: str) -> bool:
+        """True if the handler excludes the directory *path*."""
+        excluded = getattr(handler, "_excluded", None)
+        if excluded is None:
+            return False
+        try:
+            return bool(excluded(path, is_directory=True))
+        except Exception:
+            return False
+
+    def refresh(self) -> None:
+        """Watch directories under recursive watches that have none yet.
+
+        A directory created while it was ignored is left unwatched; this
+        picks it up once the ignore rules change.
+        """
+        with self._lock:
+            roots = {
+                id(iwatch): (iwatch, handler)
+                for _path, handler, _recursive, iwatch in self._wd_info.values()
+                if iwatch.recursive
+            }
+        for iwatch, handler in roots.values():
+            for dirpath, dirnames, _ in os.walk(iwatch.path):
+                kept = []
+                for d in dirnames:
+                    sub = os.path.join(dirpath, d)
+                    if d.startswith(".") or self._skip_dir(handler, sub):
+                        continue
+                    kept.append(d)
+                    with self._lock:
+                        if sub in self._path_to_wd:
+                            continue
+                    wd = self._add_wd(sub, handler, recursive_root=True, iwatch=iwatch)
+                    if wd >= 0:
+                        with iwatch.lock:
+                            iwatch.wds.append(wd)
+                dirnames[:] = kept
+
     def _walk_new_dir(self, root: str, handler: Any, iwatch: _IWatch) -> None:
         """Watch every subdirectory under root and report the files found."""
-        excluded = getattr(handler, "_excluded", None)
-
-        def _skip(path: str) -> bool:
-            if excluded is None:
-                return False
-            try:
-                return bool(excluded(path))
-            except Exception:
-                return False
-
         try:
             for dirpath, dirnames, filenames in os.walk(root):
                 kept = []
                 for d in dirnames:
                     sub = os.path.join(dirpath, d)
-                    if d.startswith(".") or _skip(sub):
+                    if d.startswith(".") or self._skip_dir(handler, sub):
                         continue
                     kept.append(d)
                     wd = self._add_wd(sub, handler, recursive_root=True, iwatch=iwatch)

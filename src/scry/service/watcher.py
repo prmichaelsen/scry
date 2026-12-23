@@ -95,6 +95,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -150,6 +151,7 @@ from scry.config import (
     get_index_heartbeat_path,
     get_lock_path,
     get_periodic_rescan_s,
+    get_scan_project_dirs,
     get_project_root,
     get_watch_exclude_dirs,
     is_scry_own_db_file,
@@ -158,6 +160,7 @@ from scry.config import (
     get_watch_exclude_subdir_names,
     get_watch_track_tree_dirs,
 )
+from scry.service.ignore import IGNORE_FILENAMES, IgnoreRules
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
 
 
@@ -195,6 +198,22 @@ _OVERFLOW_BACKOFF_S: float = 10.0
 # has elapsed.  Prevents perpetual back-to-back rescans from starving modify
 # events when overflows recur during a rescan window.
 _RESCAN_COOLDOWN_S: float = 30.0
+
+# Delay between an ignore-file edit and the rescan it causes; edits within the
+# window (a checkout touching several ignore files) share one rescan.
+_IGNORE_RESCAN_DELAY_S: float = 1.0
+
+# Longest wait for a debouncer thread at shutdown.  Its callback may be stuck in
+# a stat() on a dead mount; the thread is a daemon, so leaving it is safe.
+_DEBOUNCER_JOIN_S: float = 2.0
+
+
+def _log(message: str) -> None:
+    """Write to stderr; a closed or full stderr must not kill the caller."""
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
 
 
 class LockFile:
@@ -278,45 +297,81 @@ def _pid_alive(pid: int) -> bool:
 
 
 class _Debouncer:
-    """Per-path delayed callback. Resets the timer when the same path fires again."""
+    """One scheduler per event kind, with one pending deadline per path."""
 
     def __init__(self, delay_ms: int, callback) -> None:
         self.delay = delay_ms / 1000.0
         self.callback = callback
-        self._timers: dict[str, threading.Timer] = {}
-        self._lock = threading.Lock()
+        self._pending: OrderedDict[str, tuple[float, tuple]] = OrderedDict()
+        self._condition = threading.Condition()
+        self._worker: threading.Thread | None = None
+        self._closed = False
 
     def trigger(self, key: str, *args) -> None:
-        with self._lock:
-            existing = self._timers.get(key)
-            if existing is not None:
-                existing.cancel()
-            timer = threading.Timer(self.delay, self._fire, args=(key, args))
-            self._timers[key] = timer
-            timer.daemon = True
-            timer.start()
+        with self._condition:
+            if self._closed:
+                return
+            # Fixed delay means insertion order is also deadline order.
+            self._pending[key] = (time.monotonic() + self.delay, args)
+            self._pending.move_to_end(key)
+            if self._worker is None:
+                worker = threading.Thread(target=self._run, daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError as exc:
+                    # Out of threads.  The event stays pending and the next
+                    # trigger tries again.
+                    _log(f"[scry watcher] could not start debounce thread: {exc}")
+                    return
+                self._worker = worker
 
-    def _fire(self, key: str, args: tuple) -> None:
-        with self._lock:
-            self._timers.pop(key, None)
+    def _run(self) -> None:
         try:
-            self.callback(*args)
-        except Exception as exc:
-            # Watcher must never crash; log and swallow per-event errors.
-            print(f"[scry watcher] error processing {key!r}: {exc}", file=sys.stderr)
+            self._deliver()
+        finally:
+            # Whatever ended the loop, let the next trigger start a new thread.
+            with self._condition:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+
+    def _deliver(self) -> None:
+        while True:
+            with self._condition:
+                if not self._pending:
+                    self._worker = None
+                    return
+                key = next(iter(self._pending))
+                deadline, args = self._pending[key]
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    self._condition.wait(remaining)
+                    continue
+                self._pending.popitem(last=False)
+            try:
+                self.callback(*args)
+            except Exception as exc:
+                _log(f"[scry watcher] error processing {key!r}: {exc}")
 
     def shutdown(self) -> None:
-        with self._lock:
-            for t in self._timers.values():
-                t.cancel()
-            self._timers.clear()
+        with self._condition:
+            self._closed = True
+            self._pending.clear()
+            self._condition.notify()
+            worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=_DEBOUNCER_JOIN_S)
 
 
 class _Handler(FileSystemEventHandler):
     def __init__(self, watcher: "ScryWatcher") -> None:
         self.watcher = watcher
 
-    def _excluded(self, path: str) -> bool:
+    def _never_indexed(self, path: str) -> bool:
+        """True for paths that cannot have rows, whatever the ignore rules say.
+
+        Deletes are filtered by this alone: a file that is ignored now may
+        have been indexed before the rule was added.
+        """
         try:
             rel = Path(path).relative_to(self.watcher.project_root)
         except ValueError:
@@ -326,8 +381,46 @@ class _Handler(FileSystemEventHandler):
             return True
         # Never react to the index's own DB or sidecars, whatever the path to
         # them looks like (a symlinked .scry has no dot part in its real path).
-        if is_scry_own_db_file(path, self.watcher._own_data_dir):
+        return is_scry_own_db_file(path, self.watcher._own_data_dir)
+
+    def _ignored(self, path: str, rel: str, is_directory: bool) -> bool:
+        """Apply .gitignore/.scryignore the way the scan does."""
+        project_dirs = self.watcher._project_dirs
+        if is_directory:
+            # Keep directories that lead to an opted-in tree.
+            for opted_in in project_dirs | self.watcher._track_tree_dirs:
+                if opted_in == rel or opted_in.startswith(rel + "/"):
+                    return False
+        floor = ""
+        for project_dir in project_dirs:
+            if rel.startswith(project_dir + "/"):
+                child, _, rest = rel[len(project_dir) + 1:].partition("/")
+                if rest:
+                    # Each child is its own ignore root; the parent's rules
+                    # do not apply (as in surface() and sweep()).
+                    floor, rel = f"{project_dir}/{child}", rest
+                elif is_directory:
+                    return False
+                break
+        rules = IgnoreRules(
+            self.watcher.project_root / floor,
+            () if floor else self.watcher._track_tree_dirs,
+        )
+        if not rules.ignored(rel, is_directory):
+            return False
+        # The scan follows directory symlinks even when their name is ignored.
+        return not (os.path.islink(path) and os.path.isdir(path))
+
+    def _check_ignore_file(self, path: str) -> None:
+        """Rescan when an ignore file that affects the index changed."""
+        parent, name = os.path.split(path)
+        if name in IGNORE_FILENAMES and not self._excluded(parent, is_directory=True):
+            self.watcher._on_ignore_rules_changed()
+
+    def _excluded(self, path: str, is_directory: bool = False) -> bool:
+        if self._never_indexed(path):
             return True
+        rel = Path(path).relative_to(self.watcher.project_root)
         # Exclude by filename — high-frequency operational files configured
         # via [watch] exclude_filenames in config.toml.  These never carry
         # @scry.entry markers so skipping them has no recall cost and
@@ -359,6 +452,8 @@ class _Handler(FileSystemEventHandler):
         # targeted per-track watches are registered for specific subdirs.
         # Allow paths that match the per-track watch pattern; exclude all others
         # (including .instances/, state files, timestamps, locks, etc.).
+        # Listing a tree here is an explicit opt-in and such trees are commonly
+        # gitignored, so _ignored() applies only ignore files inside the tree.
         if self.watcher._track_tree_dirs:
             rel_str = str(rel)
             for td in self.watcher._track_tree_dirs:
@@ -374,28 +469,30 @@ class _Handler(FileSystemEventHandler):
                         return True
                     # Allow files directly in the track tree root (e.g. AUDITOR_ROADMAP.md).
                     if len(parts) == 1:
-                        return False
+                        return self._ignored(path, rel_str, is_directory)
                     # Allow files directly in a track dir (wake.md, canary.md, etc.).
                     if len(parts) == 2:
-                        return False
+                        return self._ignored(path, rel_str, is_directory)
                     # Allow files anywhere under track/reports/ (recursive watch).
                     if parts[1] == "reports":
-                        return False
+                        return self._ignored(path, rel_str, is_directory)
                     # Allow files directly in track/inbox/ (non-recursive watch).
                     if parts[1] == "inbox" and len(parts) == 3:
-                        return False
+                        return self._ignored(path, rel_str, is_directory)
                     # Exclude everything else (.instances already caught by dot
                     # check; also excludes state/, followup/, .consumed/, etc.).
                     return True
-        return False
+        return bool(rel.parts) and self._ignored(path, rel.as_posix(), is_directory)
 
     def on_modified(self, event: FileSystemEvent) -> None:
+        self._check_ignore_file(event.src_path)
         if event.is_directory or self._excluded(event.src_path):
             return
         self.watcher.debounce_modify(event.src_path)
 
     def on_created(self, event: FileSystemEvent) -> None:
-        if self._excluded(event.src_path):
+        self._check_ignore_file(event.src_path)
+        if self._excluded(event.src_path, event.is_directory):
             return
         if event.is_directory:
             created = Path(event.src_path)
@@ -434,7 +531,9 @@ class _Handler(FileSystemEventHandler):
         if event.src_path in self.watcher._symlink_watches:
             self.watcher._unschedule_for_symlink(event.src_path)
             return
-        self.watcher.debounce_delete(event.src_path)
+        self._check_ignore_file(event.src_path)
+        if not self._never_indexed(event.src_path):
+            self.watcher.debounce_delete(event.src_path)
 
     def on_moved(self, event: FileSystemEvent) -> None:
         if event.is_directory:
@@ -445,10 +544,14 @@ class _Handler(FileSystemEventHandler):
         # exclusion and flood the writer with "not in subpath" errors, because
         # reindex_file() calls abs_path.relative_to(project_root) which raises
         # ValueError for paths outside project_root.
-        if hasattr(event, "src_path") and event.src_path and not self._excluded(event.src_path):
-            self.watcher.debounce_delete(event.src_path)
-        if hasattr(event, "dest_path") and event.dest_path and not self._excluded(event.dest_path):
-            self.watcher.debounce_modify(event.dest_path)
+        if hasattr(event, "src_path") and event.src_path:
+            self._check_ignore_file(event.src_path)
+            if not self._never_indexed(event.src_path):
+                self.watcher.debounce_delete(event.src_path)
+        if hasattr(event, "dest_path") and event.dest_path:
+            self._check_ignore_file(event.dest_path)
+            if not self._excluded(event.dest_path):
+                self.watcher.debounce_modify(event.dest_path)
 
     def on_error(self, event) -> None:  # type: ignore[override]
         """Called by watchdog on emitter errors (including inotify overflow).
@@ -533,6 +636,12 @@ class ScryWatcher:
             self._track_tree_dirs: frozenset = get_watch_track_tree_dirs(self.project_root)
         else:
             self._track_tree_dirs = frozenset(track_tree_dirs)
+        # scan_project_dirs: each child is its own ignore root.
+        self._project_dirs: frozenset = get_scan_project_dirs(self.project_root)
+        # Pending rescan after an ignore-file edit (None when there is none).
+        self._ignore_timer: Optional[threading.Timer] = None
+        self._ignore_timer_lock = threading.Lock()
+        self._refresh_watches = False
         # Set of track dir abs-path strings already registered (dedup guard for
         # _add_track_watches() called from multiple paths).
         self._track_watches: set[str] = set()
@@ -983,6 +1092,10 @@ class ScryWatcher:
             if self._overflow_timer is not None:
                 self._overflow_timer.cancel()
                 self._overflow_timer = None
+        with self._ignore_timer_lock:
+            if self._ignore_timer is not None:
+                self._ignore_timer.cancel()
+                self._ignore_timer = None
         # Unschedule all symlink watches BEFORE stopping the main observer so
         # that unschedule() can still reach the observer's internal watch map.
         for _key, (_target, watch) in list(self._symlink_watches.items()):
@@ -1042,7 +1155,31 @@ class ScryWatcher:
             return
         self._write_queue.put((1, next(self._write_seq), ("delete", abs_path)))
 
-    def _schedule_rescan(self, reason: str = "") -> None:
+    def _on_ignore_rules_changed(self, delay: float = _IGNORE_RESCAN_DELAY_S) -> None:
+        """An ignore file changed: rescan soon, once per burst of edits.
+
+        Events for ignored files are dropped, so files that a rule change
+        re-admits are only found by a rescan.
+        """
+        with self._ignore_timer_lock:
+            if self._stopped or not self.is_primary or self._ignore_timer is not None:
+                return
+            timer = threading.Timer(delay, self._rescan_for_ignore_rules)
+            timer.daemon = True
+            timer.start()
+            self._ignore_timer = timer
+
+    def _rescan_for_ignore_rules(self) -> None:
+        with self._ignore_timer_lock:
+            self._ignore_timer = None
+        self._refresh_watches = True
+        if not self._schedule_rescan("ignore rules changed"):
+            # A rescan is pending (it may have read the old rules already) or
+            # the cooldown is running.  This request must not be lost.
+            left = self._last_rescan_time + _RESCAN_COOLDOWN_S - time.monotonic()
+            self._on_ignore_rules_changed(max(left, _IGNORE_RESCAN_DELAY_S))
+
+    def _schedule_rescan(self, reason: str = "") -> bool:
         """Schedule a full surface() rescan via the writer queue (idempotent).
 
         Respects a cooldown window (``_RESCAN_COOLDOWN_S``) after the previous
@@ -1050,18 +1187,19 @@ class ScryWatcher:
         silently dropped.  This prevents perpetual back-to-back rescans from
         starving modify events when overflows recur during a rescan window.
         A new overflow signal that arrives after the cooldown expires will
-        successfully schedule the next rescan.
+        successfully schedule the next rescan.  Returns whether it was queued.
         """
         with self._rescan_lock:
             if self._rescan_pending:
-                return
+                return False
             # Cooldown: suppress if the last rescan finished too recently.
             if time.monotonic() - self._last_rescan_time < _RESCAN_COOLDOWN_S:
-                return
+                return False
             self._rescan_pending = True
         if reason:
             print(f"[scry watcher] scheduling full rescan: {reason}", file=sys.stderr)
         self._write_queue.put((0, next(self._write_seq), ("rescan", "")))
+        return True
 
     def _on_overflow(self) -> None:
         """Handle kernel inotify queue overflow.
@@ -1283,6 +1421,13 @@ class ScryWatcher:
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count
                         try:
+                            if self._refresh_watches:
+                                # Before the scan, so a file written during it
+                                # is seen by one or the other.
+                                self._refresh_watches = False
+                                observer = self._observer
+                                if isinstance(observer, SingleFdInotifyObserver):
+                                    observer.refresh()
                             surface(conn, project_root=self.project_root, force=False)
                             _msg = "rescan complete"
                             if _n_overflow > 0:
