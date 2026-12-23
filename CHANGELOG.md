@@ -6,6 +6,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `scry_sql` now limits each query. It read every row into memory with no limit,
+  so a join with a missing condition could use gigabytes from a small index.
+  Results stop at 10,000 rows or 20 million characters, and a result that was
+  cut off says so with `truncated` and `truncated_reason`. A query that runs
+  longer than 30 s is stopped and returns an error.
+
 ## [0.52.12] - 2026-12-19
 
 ### Fixed

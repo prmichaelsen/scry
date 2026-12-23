@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Any
+
+# Limits on one query, so a bad join cannot exhaust memory or hang the server.
+MAX_ROWS = 10_000
+MAX_RESULT_CHARS = 20_000_000  # total size of text and blob values
+MAX_SECONDS = 30.0
+_PROGRESS_STEPS = 10_000  # SQLite VM instructions between deadline checks
 
 _MUTATORS = (
     "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE",
@@ -101,13 +108,49 @@ def run_query(conn: sqlite3.Connection, query: str) -> dict[str, Any]:
     err = validate_query(query)
     if err:
         return {"error": err}
+    deadline = time.monotonic() + MAX_SECONDS
+    timed_out = False
+
+    def check_deadline() -> bool:
+        nonlocal timed_out
+        timed_out = time.monotonic() >= deadline
+        return timed_out  # True makes SQLite interrupt the query
+
+    conn.set_progress_handler(check_deadline, _PROGRESS_STEPS)
+    cursor = None
     try:
         cursor = conn.execute(query)
-        rows = cursor.fetchall()
         columns = [d[0] for d in cursor.description] if cursor.description else []
-        results = [dict(zip(columns, row)) for row in rows]
-        return {"results": results, "row_count": len(results)}
+        results: list[dict[str, Any]] = []
+        size = 0
+        cut_off = ""
+        # Fetch one row at a time so rows past a limit are never held.
+        for row in cursor:
+            if len(results) >= MAX_ROWS:
+                cut_off = f"{MAX_ROWS} rows"
+                break
+            size += sum(len(v) for v in row if isinstance(v, (str, bytes)))
+            if size > MAX_RESULT_CHARS:
+                cut_off = f"{MAX_RESULT_CHARS} characters of data"
+                break
+            results.append(dict(zip(columns, row)))
+        out: dict[str, Any] = {"results": results, "row_count": len(results)}
+        if cut_off:
+            out["truncated"] = True
+            out["truncated_reason"] = (
+                f"result cut off at the limit of {cut_off}; more rows exist. "
+                "Check the join conditions, select fewer columns, aggregate, "
+                "or page with ORDER BY and LIMIT/OFFSET."
+            )
+        return out
     except sqlite3.OperationalError as exc:
+        if timed_out:
+            return {
+                "error": (
+                    f"query stopped after the {MAX_SECONDS:g} s time limit. "
+                    "Check for a join with a missing condition, or narrow the query."
+                )
+            }
         msg = str(exc)
         if "no such column" in msg:
             # Extract column name from "no such column: <name>" or
@@ -120,3 +163,7 @@ def run_query(conn: sqlite3.Connection, query: str) -> dict[str, Any]:
             hint = _MISSING_COLUMN_HINTS.get(col, _GENERIC_SCHEMA_HINT)
             return {"error": f"{msg} — {hint}"}
         return {"error": msg}
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.set_progress_handler(None, 0)

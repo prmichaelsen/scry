@@ -70,6 +70,11 @@ async def scry_sql(query: str) -> str:
 
     Returns JSON: {"results": [...], "row_count": N}
 
+    Results stop at 10,000 rows or 20 million characters of data. A result that
+    was cut off also has "truncated": true and "truncated_reason", and row_count
+    is then the number of rows returned, not the total. A query that runs longer
+    than 30 s returns an "error".
+
     When the watcher heartbeat is stale (daemon alive but indexing stopped),
     a "_scry_index_warning" field is prepended to the response.  This does
     not affect "results" or "row_count" — it is an advisory only.
