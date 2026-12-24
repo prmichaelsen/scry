@@ -6,6 +6,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `scry_scrub`'s marker stripper closed a block on any line that contained
+  `@scry.<type>.end`, including prose that mentioned it and lines with text
+  after it. It now follows scry-spec 1.3.3 FR1: only a line that is the
+  sentinel alone, plus host comment delimiters, closes a block. Tests 35 to 37
+  are in `tests/test_closing_sentinel.py`. Parsing is still done by scry-parse,
+  whose Python release 1.3.0 closes on the loose form; two strict xfail tests
+  mark that until scry-parse is fixed.
+
 ## [0.52.12] - 2026-12-19
 
 ### Fixed
