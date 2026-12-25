@@ -26,6 +26,7 @@ class RebuildAbortedError(RuntimeError):
     """
     pass
 
+from scry.service.body_guard import blank_body, is_body_forbidden, purge_forbidden_bodies
 from scry.config import (
     BINARY_SNIFF_BYTES,
     EXCLUDED_DIRS,
@@ -694,6 +695,11 @@ def upsert_file(
     applied before the hard-coded exclusion checks.
     """
     rel_path = str(abs_path.relative_to(project_root))
+    # Secret and ignored files never get a body, on any caller's path (the
+    # watcher does not run the walk's ignore filtering).
+    if is_body_forbidden(rel_path, project_root):
+        blank_body(conn, rel_path)
+        return False
     if not _should_index_body(abs_path, rel_path, body, body_config):
         return False
 
@@ -1528,6 +1534,10 @@ def surface(
                     if not _should_index_body(abs_p, p, "", body_cfg):
                         _wconn.execute("DELETE FROM scry__file WHERE path = ?", (p,))
                         body_scope_pruned += 1
+
+        # Heal indexes written before secret/ignored files were kept out.
+        if path is None:
+            body_scope_pruned += sum(purge_forbidden_bodies(_wconn, root))
 
         _wconn.commit()
 
