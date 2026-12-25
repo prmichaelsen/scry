@@ -26,7 +26,12 @@ class RebuildAbortedError(RuntimeError):
     """
     pass
 
-from scry.service.body_guard import blank_body, is_body_forbidden, purge_forbidden_bodies
+from scry.service.body_guard import (
+    blank_body,
+    is_ignored,
+    is_secret_path,
+    purge_forbidden_bodies,
+)
 from scry.config import (
     BINARY_SNIFF_BYTES,
     EXCLUDED_DIRS,
@@ -676,6 +681,26 @@ def upsert_bind(
         )
 
 
+def _write_mtime_stub(conn: sqlite3.Connection, abs_path: Path, rel_path: str) -> None:
+    """Make *rel_path*'s row hold its mtime and nothing else."""
+    try:
+        mtime = str(abs_path.stat().st_mtime)
+    except OSError:
+        return
+    conn.execute(
+        """
+        INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
+        VALUES (?, NULL, '', '', ?)
+        ON CONFLICT(path) DO UPDATE SET
+            doc_id = NULL, body = '', content_hash = '',
+            last_modified = excluded.last_modified
+        WHERE body != '' OR content_hash != '' OR doc_id IS NOT NULL
+           OR last_modified != excluded.last_modified
+        """,
+        (rel_path, mtime),
+    )
+
+
 # ---------------------------------------------------------------------------
 # upsert_file
 # ---------------------------------------------------------------------------
@@ -690,17 +715,26 @@ def upsert_file(
 ) -> bool:
     """Upsert a file body into scry__file if it passes exclusion checks.
 
-    Returns True if the row was written (new or updated), False if skipped.
-    When body_config is provided, body_mode and [scope.body] globs are also
-    applied before the hard-coded exclusion checks.
+    Returns True if the body was written (new or updated), False if skipped.
+
+    The rules hold here, where the row is written, so every caller (the
+    surface walk, the sweep, the watcher) produces the same row.  Without a
+    *body_config* the project's config.toml is read.  A file whose body is
+    not stored keeps an mtime-only row and loses any text stored earlier; an
+    ignored file gets no row, as the walk and the sweep never visit it.
     """
     rel_path = str(abs_path.relative_to(project_root))
+    if body_config is None:
+        body_config = get_body_config(project_root)
     # Secret and ignored files never get a body, on any caller's path (the
     # watcher does not run the walk's ignore filtering).
-    if is_body_forbidden(rel_path, project_root):
+    if is_ignored(rel_path, project_root, get_scan_project_dirs(project_root)):
         blank_body(conn, rel_path)
         return False
-    if not _should_index_body(abs_path, rel_path, body, body_config):
+    if is_secret_path(rel_path) or not _should_index_body(
+        abs_path, rel_path, body, body_config
+    ):
+        _write_mtime_stub(conn, abs_path, rel_path)
         return False
 
     h = _body_hash(body)
@@ -788,11 +822,11 @@ def reindex_file(
             writing.  Pass False when the caller batches commits itself
             (e.g. surface() with batch_size > 1).  The watcher always
             passes the default to preserve per-file commit latency.
-        _body_config: When provided, applies body_mode and [scope.body]
-            glob filtering to body FTS indexing for this file.
-        _marker_scopes: When provided, applies [scope.entry/anchor/bind]
-            filtering — skips upserts for marker types whose scope
-            excludes this file.
+        _body_config: body_mode and [scope.body] to apply to this file's
+            body (default: read from project config.toml).
+        _marker_scopes: [scope.entry/anchor/bind] to apply — upserts are
+            skipped for marker types whose scope excludes this file
+            (default: read from project config.toml).
     """
     rel_path = str(abs_path.relative_to(project_root))
     # Never open SQLite files or the live index DB / sidecars: a plain
@@ -814,14 +848,13 @@ def reindex_file(
         return ParseResult()
     parsed = parse_markers(content)
 
-    # Determine which marker types are in scope for this file.
-    index_entries = True
-    index_anchors = True
-    index_binds = True
-    if _marker_scopes is not None:
-        index_entries = _matches_scope_globs(rel_path, _marker_scopes.entry)
-        index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
-        index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
+    # Determine which marker types are in scope for this file.  Read from
+    # config when the caller passes none (the watcher does not).
+    if _marker_scopes is None:
+        _marker_scopes = get_marker_scopes(project_root)
+    index_entries = _matches_scope_globs(rel_path, _marker_scopes.entry)
+    index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
+    index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
 
     # Collect moved-doc IDs for Trigger 2 (link fixer path-change handling).
     moved_doc_ids: list[str] = []

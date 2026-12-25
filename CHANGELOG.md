@@ -18,6 +18,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The watcher ignored `body_mode`, `[scope.body]` and `[scope.entry]`,
+  `[scope.anchor]`, `[scope.bind]`, so a file's row depended on which path
+  indexed it. The settings are now read where the row is written. A file
+  whose body is not stored keeps an mtime-only row and loses any text stored
+  earlier.
+
 - `scry_scrub`'s marker stripper closed a block on any line that contained
   `@scry.<type>.end`, including prose that mentioned it and lines with text
   after it. It now follows scry-spec 1.3.3 FR1: only a line that is the
