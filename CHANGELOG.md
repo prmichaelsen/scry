@@ -6,6 +6,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- The watcher stored the text of gitignored files, secret files among them,
+  in `scry__file.body`, readable with `scry_sql` and `scry_grep`. No body is
+  now stored for anything under a `secrets/` or `.secrets/` directory, for
+  `.env` and `.dev.vars` files, or for files matched by `.gitignore` or
+  `.scryignore`, whichever path indexes them. A full `surface` blanks such
+  rows. New `scry purge-bodies [path]` blanks them and rewrites the database
+  file so the deleted text is gone.
+
 ### Fixed
 
 - `scry_scrub`'s marker stripper closed a block on any line that contained
