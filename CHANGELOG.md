@@ -18,6 +18,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A marker with an unquoted date in `extras` aborted the whole `surface` walk
+  (`Object of type date is not JSON serializable`), the daemon's startup scan
+  included. Dates are stored as ISO text.
 - The watcher ignored `body_mode`, `[scope.body]` and `[scope.entry]`,
   `[scope.anchor]`, `[scope.bind]`, so a file's row depended on which path
   indexed it. The settings are now read where the row is written. A file

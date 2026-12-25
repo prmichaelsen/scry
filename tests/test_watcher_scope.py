@@ -139,3 +139,14 @@ def test_ignored_file_gets_no_row_from_the_watcher_call(tmp_path: Path) -> None:
     reindex_file(conn, _write(root / "agent/lessons/x.stderr", "noise\n"), root)
 
     assert _row(conn, "agent/lessons/x.stderr") is None
+
+
+def test_unquoted_date_in_extras_does_not_abort_the_walk(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    entry = ENTRY.replace("weight: 0.5\n", "weight: 0.5\nextras:\n  decided_at: 2026-12-18\n")
+    _write(root / "agent/lessons/dated.md", entry)
+    conn = _conn(tmp_path / "db")
+    surface(conn, project_root=root)
+
+    extras = conn.execute("SELECT extras FROM scry__doc").fetchone()[0]
+    assert extras == '{"decided_at":"2026-12-18"}'
