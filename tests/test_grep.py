@@ -135,8 +135,9 @@ def test_upsert_file_excluded_extension_not_indexed(conn, project_tree):
     _write(f, '{"id":"x"}\n')
     reindex_file(conn, f, project_tree)
 
-    row = conn.execute("SELECT path FROM scry__file WHERE path = 'agent/data.jsonl'").fetchone()
-    assert row is None
+    # The row holds the mtime only, as the surface walk and the sweep write it.
+    row = conn.execute("SELECT body FROM scry__file WHERE path = 'agent/data.jsonl'").fetchone()
+    assert row["body"] == ""
 
 
 def test_file_body_dedup_no_rewrite_on_same_content(conn, project_tree):
