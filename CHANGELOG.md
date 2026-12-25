@@ -18,6 +18,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A deleted file's `scry__file` row and full-text entry are removed by the
+  periodic sweep and by an unforced `surface`, not only by the watcher's
+  delete. A file behind a link whose target is gone counts as gone and is read
+  again when it returns. A file that cannot be `stat`ed because of a
+  permission or I/O error keeps its row, and a forced `surface` no longer
+  drops rows under a directory it could not list.
 - A marker with an unquoted date in `extras` aborted the whole `surface` walk
   (`Object of type date is not JSON serializable`), the daemon's startup scan
   included. Dates are stored as ISO text.

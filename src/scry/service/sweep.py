@@ -56,6 +56,13 @@ def _load_cache(conn: sqlite3.Connection) -> dict[str, float]:
     return cache
 
 
+def _row_paths(conn: sqlite3.Connection) -> list[str]:
+    try:
+        return [r[0] for r in conn.execute("SELECT path FROM scry__file").fetchall()]
+    except sqlite3.OperationalError:
+        return []
+
+
 def _ignored(fp: Path, root: Path, spec_cache: dict[Path, tuple[Any, Any]]) -> bool:
     """True if *fp* matches a .gitignore/.scryignore in any ancestor dir.
 
@@ -88,7 +95,8 @@ def sweep(
 ) -> dict[str, int]:
     """Index changed files under *roots* (paths relative to *project_root*).
 
-    Returns counts: ``checked``, ``changed``, ``flagged_missing``.
+    Returns counts: ``checked``, ``changed``, ``flagged_missing``, ``healed``,
+    ``rows_pruned``.
     """
     root = Path(project_root)
     body_cfg = get_body_config(root)
@@ -100,8 +108,9 @@ def sweep(
     child_roots = project_child_roots(root, project_dirs) if project_dirs else []
     excl_names = get_watch_exclude_filenames(root)
     cache = _load_cache(conn)
+    row_paths = _row_paths(conn)
 
-    from scry.service.surface import reindex_file
+    from scry.service.surface import prune_gone_file_rows, reindex_file
 
     root_s = str(root)
     visited: set[str] = set()
@@ -249,4 +258,15 @@ def sweep(
                 pending += 1
     if pending:
         conn.commit()
-    return {"checked": checked, "changed": changed, "flagged_missing": flagged, "healed": healed}
+    # Drop rows of files that are gone, anywhere in the index (not only under
+    # the swept roots).  Files the walk just saw are known to exist.
+    pruned = prune_gone_file_rows(
+        conn, root, [p for p in row_paths if p not in visited]
+    )
+    return {
+        "checked": checked,
+        "changed": changed,
+        "flagged_missing": flagged,
+        "healed": healed,
+        "rows_pruned": pruned,
+    }
