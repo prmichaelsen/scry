@@ -18,6 +18,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A session that had not loaded `scry_sql`'s description could not learn the
+  argument's name or `scry__doc`'s columns. The server instructions now name
+  the argument (`query`) and list the columns, and a "no such column" error
+  lists them too. A guessed path column (`path`, `file_path`, `source_path`
+  and the like) is told `current_path`, and an aliased name (`d.tags`) gets
+  the hint the bare name gets.
 - A deleted file's `scry__file` row and full-text entry are removed by the
   periodic sweep and by an unforced `surface`, not only by the watcher's
   delete. A file behind a link whose target is gone counts as gone and is read

@@ -11,6 +11,25 @@ _MUTATORS = (
     "VACUUM", "REINDEX",
 )
 
+# The columns of scry__doc. The server instructions and the "no such column"
+# error both state them from here, and a test holds this list to the table
+# the migrations make.
+SCRY_DOC_COLUMNS = (
+    "id", "kind", "summary", "rationale", "applies", "status", "weight",
+    "current_path", "content_hash", "ephemeral", "missing_since", "extras",
+    "created_at", "updated_at",
+)
+
+_COLUMN_LIST = f"scry__doc columns: {', '.join(SCRY_DOC_COLUMNS)}."
+
+# Part of the server instructions. A client that defers tool schemas lets a
+# session call scry_sql without having read its input schema or description.
+SCRY_SQL_INTERFACE = (
+    "scry_sql takes one argument named `query`: a SELECT or WITH statement. "
+    f"{_COLUMN_LIST} current_path is the file's path; scry__doc has no "
+    "`path` column."
+)
+
 # Targeted hints for columns that don't exist on scry__doc but agents
 # commonly query (because the @scry.entry YAML fields share those names).
 _MISSING_COLUMN_HINTS: dict[str, str] = {
@@ -31,10 +50,21 @@ _MISSING_COLUMN_HINTS: dict[str, str] = {
     ),
 }
 
+# Names a caller guesses for scry__doc.current_path.
+_PATH_GUESSES = (
+    "path", "file_path", "filepath", "source_path", "source_file", "file",
+    "filename",
+)
+
+_MISSING_COLUMN_HINTS.update(dict.fromkeys(_PATH_GUESSES, (
+    "scry__doc's path column is current_path, and scry__file has `path`. "
+    f"{_COLUMN_LIST}"
+)))
+
 _GENERIC_SCHEMA_HINT = (
-    "Check the scry_sql tool description for the full schema. "
-    "Common mistakes: 'tags' is not a column on scry__doc — "
-    "use scry__doc_tag join table instead."
+    f"{_COLUMN_LIST} A doc's file path is current_path. Tags are in the "
+    "join table scry__doc_tag (doc_id, tag). The scry_sql tool description "
+    "has the full schema."
 )
 
 
@@ -117,6 +147,8 @@ def run_query(conn: sqlite3.Connection, query: str) -> dict[str, Any]:
                 col = msg.rsplit(": ", 1)[-1].strip()
             elif "named " in msg:
                 col = msg.rsplit("named ", 1)[-1].strip()
-            hint = _MISSING_COLUMN_HINTS.get(col, _GENERIC_SCHEMA_HINT)
+            # SQLite prints an aliased name as written (d.tags).
+            bare = col.rsplit(".", 1)[-1].lower()
+            hint = _MISSING_COLUMN_HINTS.get(bare, _GENERIC_SCHEMA_HINT)
             return {"error": f"{msg} — {hint}"}
         return {"error": msg}
