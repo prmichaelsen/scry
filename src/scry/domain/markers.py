@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+from datetime import date, time
 from typing import Any
 
 import yaml
@@ -163,7 +164,11 @@ def _coerce_extras(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         # Keys are stringified to be safe; values pass through (already scalar
         # per parser contract — non-scalars would have failed at parse time).
-        return {str(k): v for k, v in value.items()}
+        # An unquoted YAML date is a scalar but not JSON; store it as ISO text.
+        return {
+            str(k): v.isoformat() if isinstance(v, (date, time)) else v
+            for k, v in value.items()
+        }
     return {}
 
 
