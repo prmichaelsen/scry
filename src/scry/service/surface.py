@@ -4,11 +4,13 @@ Also exposes shared upsert helpers used by the watcher daemon.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -272,6 +274,7 @@ def _walk_project(
     root: Path,
     exclude_dirs: "frozenset[str] | None" = None,
     exclude_names: "frozenset[str] | None" = None,
+    unlisted: "list[str] | None" = None,
 ) -> Iterable[Path]:
     """Walk project tree following symlinks, with .gitignore and .scryignore filtering.
 
@@ -289,12 +292,20 @@ def _walk_project(
             ``EXCLUDED_DIRS`` and gitignore filtering).
         exclude_names: Optional bare directory names pruned at any depth, in
             addition to ``EXCLUDED_DIRS`` (``[watch] scan_exclude_subdir_names``).
+        unlisted: Optional list that receives the absolute path of every
+            directory whose listing failed.
     """
     visited: set[Path] = set()
     gitignore_specs: dict[Path, Any] = {}
     scryignore_specs: dict[Path, Any] = {}
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+    def _on_error(exc: OSError) -> None:
+        if unlisted is not None and exc.filename:
+            unlisted.append(str(exc.filename))
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=True, onerror=_on_error
+    ):
         dp = Path(dirpath)
         real = dp.resolve()
         if real in visited:
@@ -1062,6 +1073,46 @@ def handle_file_deletion(conn: sqlite3.Connection, rel_path: str) -> None:
     conn.commit()
 
 
+def _file_is_gone(abs_path: str) -> bool:
+    """True when *abs_path* is certainly not a file the index can read.
+
+    Decided by ``stat`` of the one path, never by a directory listing: a
+    permission or I/O error proves nothing, so the row is kept.  A dangling
+    link (a drive that is not mounted) reports ENOENT and counts as gone; the
+    next walk reads the file again once the target is back.
+    """
+    try:
+        st = os.stat(abs_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return not stat.S_ISREG(st.st_mode)
+
+
+def prune_gone_file_rows(
+    conn: sqlite3.Connection, project_root: Path, paths: Iterable[str]
+) -> int:
+    """Delete the ``scry__file`` rows among *paths* whose file is gone.
+
+    Commits in batches so a large backlog never holds the write lock for
+    long.  The DELETE trigger removes the full-text entries.  Docs are not
+    touched.  Returns the number of rows removed.
+    """
+    root_s = str(project_root)
+    if not os.path.isdir(root_s):
+        return 0
+    gone = [(p,) for p in paths if _file_is_gone(os.path.join(root_s, p))]
+    for n, start in enumerate(range(0, len(gone), _PRUNE_BATCH), start=1):
+        conn.executemany(
+            "DELETE FROM scry__file WHERE path = ?", gone[start:start + _PRUNE_BATCH]
+        )
+        conn.commit()
+        if n % _CHECKPOINT_EVERY_BATCHES == 0:
+            _passive_checkpoint(conn)
+    return len(gone)
+
+
 def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
     """Soft-delete docs; hard-delete anchors/binds/file-rows for a removed subtree."""
     now = _now()
@@ -1090,6 +1141,7 @@ def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
 
 # Batch commits between WAL checkpoints during a surface walk (20 * 50 files).
 _CHECKPOINT_EVERY_BATCHES = 20
+_PRUNE_BATCH = 200
 
 
 def _passive_checkpoint(conn: sqlite3.Connection) -> None:
@@ -1255,6 +1307,7 @@ def surface(
     _rebuild_ok = False
     try:
         visited_paths: set[str] = set()
+        unlisted: list[str] = []
         counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
         # Load scan_exclude_dirs from config to prune external project trees
@@ -1291,6 +1344,7 @@ def surface(
                 # scan_project_dirs trees are walked child-by-child below.
                 exclude_dirs=_walk_exclude_dirs | _proj_dirs,
                 exclude_names=_scan_names,
+                unlisted=unlisted,
             )
             if _proj_dirs:
                 # Each child of a scan_project_dirs entry is its own project
@@ -1300,7 +1354,9 @@ def surface(
                 files_iter = itertools.chain(
                     files_iter,
                     *(
-                        _walk_project(root / c, exclude_names=_scan_names)
+                        _walk_project(
+                            root / c, exclude_names=_scan_names, unlisted=unlisted
+                        )
                         for c in project_child_roots(root, _proj_dirs)
                     ),
                 )
@@ -1323,6 +1379,7 @@ def surface(
             files_iter = _walk_project(
                 abs_scope,
                 exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
+                unlisted=unlisted,
             )
 
         # Load mtime cache from _wconn so Option A mtime-skip is preserved
@@ -1511,29 +1568,32 @@ def surface(
                 _wconn.execute("DELETE FROM scry__doc WHERE id = ?", (r["id"],))
                 deleted.append({"table": "scry__doc", "id": r["id"]})
 
-        # Prune orphaned file-body rows whose source file is gone from disk.
-        # Gated on force, mirroring doc hard-deletion. Done independently of the
-        # doc layer so it also fixes marker-off mode, where there are no docs to
-        # reconcile. The content-backed scry__file_fts is pruned automatically by
-        # the DELETE trigger.
-        body_pruned = 0
+        # Prune file rows whose source file is gone (every walk, as the
+        # watcher's delete does).  A forced walk also drops rows for files it
+        # did not visit (now ignored or excluded), except under a directory it
+        # could not list.  Docs are only hard-deleted under force, above; rows
+        # are pruned independently so marker-off mode is covered too.
+        if path is None:
+            body_rows = _wconn.execute("SELECT path FROM scry__file").fetchall()
+        elif scope_is_file:
+            body_rows = _wconn.execute(
+                "SELECT path FROM scry__file WHERE path = ?", (path,)
+            ).fetchall()
+        else:
+            body_rows = _wconn.execute(
+                "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
+                (path, path + "/%"),
+            ).fetchall()
+        unvisited = [r["path"] for r in body_rows if r["path"] not in visited_paths]
+        body_pruned = prune_gone_file_rows(_wconn, root, unvisited)
         if force:
-            if path is None:
-                body_rows = _wconn.execute("SELECT path FROM scry__file").fetchall()
-            elif scope_is_file:
-                body_rows = _wconn.execute(
-                    "SELECT path FROM scry__file WHERE path = ?", (path,)
-                ).fetchall()
-            else:
-                body_rows = _wconn.execute(
-                    "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
-                    (path, path + "/%"),
-                ).fetchall()
-
-            for r in body_rows:
-                if r["path"] not in visited_paths:
-                    _wconn.execute("DELETE FROM scry__file WHERE path = ?", (r["path"],))
-                    body_pruned += 1
+            blind = tuple(d.rstrip(os.sep) + os.sep for d in unlisted)
+            for p in unvisited:
+                if blind and str(root / p).startswith(blind):
+                    continue
+                body_pruned += _wconn.execute(
+                    "DELETE FROM scry__file WHERE path = ?", (p,)
+                ).rowcount
 
         # Body scope cleanup: on a full surface walk, prune scry__file rows
         # that are now out of scope (body_mode changed or scope narrowed).
