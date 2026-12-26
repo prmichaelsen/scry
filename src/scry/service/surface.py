@@ -452,6 +452,33 @@ def _sync_relationships(conn: sqlite3.Connection, marker: DocMarker) -> list[str
 
 
 # ---------------------------------------------------------------------------
+# Claims: which file owns an id that two files hold
+# ---------------------------------------------------------------------------
+
+# A file's header marker is its first entry block, opening within this many
+# lines (room for a shebang, a licence note or frontmatter above it).
+HEADER_MAX_LINE = 40
+
+
+def _header_id(docs: "list[DocMarker]") -> str | None:
+    """The id of the file's header marker, or None if it has none.
+
+    Every other entry block in the file is embedded: a copy of another
+    file's marker (a saved prompt, a bundle, a test fixture) or a later
+    block in a file that holds several.
+    """
+    if docs and docs[0].span[0] <= HEADER_MAX_LINE:
+        return docs[0].id
+    return None
+
+
+def _holds_as_header(project_root: Path, rel_path: str, doc_id: str) -> bool:
+    """True if the indexable file at ``rel_path`` has ``doc_id`` as its header."""
+    docs = _file_docs(project_root / rel_path, project_root)
+    return docs is not None and _header_id(docs) == doc_id
+
+
+# ---------------------------------------------------------------------------
 # upsert_doc
 # ---------------------------------------------------------------------------
 
@@ -460,9 +487,15 @@ def upsert_doc(
     marker: DocMarker,
     rel_path: str,
     project_root: "Path | None" = None,
+    embedded: bool = False,
 ) -> "str | None":
     """Upsert a doc marker.  Returns the old path when the doc moved to a
     new path (Trigger 2 signal for the link fixer); returns None otherwise.
+
+    ``embedded`` says the marker is not the header of the file at
+    ``rel_path``.  Such a claim does not take the id from a live file that
+    has it as its header; the duplicate is recorded and nothing else
+    changes.  Claims of the same rank go to the file indexed last.
     """
     h = content_hash(marker.raw_body)
     row = conn.execute(
@@ -516,6 +549,12 @@ def upsert_doc(
                 if project_root is not None
                 else False
             )
+            keep_owner = (
+                old_still_exists
+                and embedded
+                and row["missing_since"] is None
+                and _holds_as_header(project_root, old_path, marker.id)
+            )
             if old_still_exists:
                 # Two files claim the same scry ID.  Record this so the
                 # link-checker can flag links as ambiguous.  Clear any stale
@@ -535,6 +574,8 @@ def upsert_doc(
                         f"id claimed by multiple files: {old_path} and {rel_path}",
                     ),
                 )
+                if keep_owner:
+                    return None
             else:
                 # Genuine move: signal Trigger 2 to the caller.
                 path_changed_from = old_path
@@ -869,11 +910,25 @@ def reindex_file(
 
     # Collect moved-doc IDs for Trigger 2 (link fixer path-change handling).
     moved_doc_ids: list[str] = []
+    # Ids in this file whose row points here after the upserts.  Anchors and
+    # binds of an id that another file owns are left as that file wrote them.
+    owned: set[str] = set()
     if index_entries:
+        header_id = _header_id(parsed.docs)
         for d in parsed.docs:
-            old_path = upsert_doc(conn, d, rel_path, project_root=project_root)
+            old_path = upsert_doc(
+                conn, d, rel_path, project_root=project_root,
+                embedded=d.id != header_id,
+            )
             if old_path is not None:
                 moved_doc_ids.append(d.id)
+        owned = {
+            d.id for d in parsed.docs
+            if conn.execute(
+                "SELECT 1 FROM scry__doc WHERE id = ? AND current_path = ?",
+                (d.id, rel_path),
+            ).fetchone()
+        }
         # The file may no longer hold an id it held before.
         _retire_unlisted_docs(conn, rel_path, {d.id for d in parsed.docs})
 
@@ -883,11 +938,15 @@ def reindex_file(
     )
 
     # Index file body (skipped for binary-ish / excluded files).
-    upsert_file(conn, abs_path, project_root, first_doc_id, content, _body_config)
+    upsert_file(
+        conn, abs_path, project_root,
+        first_doc_id if first_doc_id in owned else None,
+        content, _body_config,
+    )
 
     if index_anchors:
         # Clean stale anchors that were previously owned by this file's doc(s).
-        current_doc_ids = {d.id for d in parsed.docs} if index_entries else set()
+        current_doc_ids = owned
         seen_anchor_ids = {m.name for m in parsed.anchors}
         if current_doc_ids:
             placeholders = ",".join("?" * len(current_doc_ids))
@@ -901,13 +960,18 @@ def reindex_file(
             for stale_id in existing_anchors - seen_anchor_ids:
                 conn.execute("DELETE FROM scry__anchor WHERE id = ?", (stale_id,))
 
+        lost_first = first_doc_id is not None and first_doc_id not in owned
         for a in parsed.anchors:
+            if lost_first and conn.execute(
+                "SELECT 1 FROM scry__anchor WHERE id = ?", (a.name,)
+            ).fetchone():
+                continue
             upsert_anchor(conn, a, first_doc_id, rel_path)
 
     if index_binds:
         # Clean stale binds for the source doc.
         seen_bind_keys = {(_split_ref(m.ref)[0], _split_ref(m.ref)[1]) for m in parsed.binds}
-        if first_doc_id is not None:
+        if first_doc_id in owned:
             existing_binds = {
                 (r["target_id"], r["target_fragment"])
                 for r in conn.execute(
@@ -999,8 +1063,8 @@ def reindex_file(
 # File/subtree deletion handlers
 # ---------------------------------------------------------------------------
 
-def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
-    """Entry ids currently in the file, or None when it is not parseable text.
+def _file_docs(abs_path: Path, project_root: Path) -> "list[DocMarker] | None":
+    """The entry markers in the file, or None when it is not parseable text.
 
     Applies the same guards as reindex_file (SQLite files, the live index,
     oversize and binary files are never opened).
@@ -1015,7 +1079,13 @@ def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
         content = abs_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return {d.id for d in parse_markers(content).docs}
+    return parse_markers(content).docs
+
+
+def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
+    """Entry ids currently in the file, or None when it is not parseable text."""
+    docs = _file_docs(abs_path, project_root)
+    return None if docs is None else {d.id for d in docs}
 
 
 def _retire_unlisted_docs(
