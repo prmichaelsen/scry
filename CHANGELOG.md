@@ -4,6 +4,20 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.14] - 2026-12-26
+
+### Fixed
+
+- A copy of a marker could take its id from the owning file, because the
+  file indexed last won. A saved system prompt, which holds the entry blocks
+  of every file it included, took ids this way. A file's header marker (its
+  first entry block, opening in the first 40 lines) now keeps the id against
+  any claim from further down another file. The duplicate is still recorded
+  as a `duplicate_id` warning, and a losing copy no longer removes the
+  owner's anchors or binds. Two files that both hold an id as their header,
+  or both hold it further down, behave as before: the file indexed last wins,
+  so a move by copy and delete still follows the new file.
+
 ## [0.52.13] - 2026-12-25
 
 ### Security
