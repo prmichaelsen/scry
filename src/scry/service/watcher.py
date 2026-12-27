@@ -147,6 +147,9 @@ from scry.config import (
     EXCLUDED_DIRS,
     get_db,
     get_db_path,
+    get_db_readonly,
+    get_scan_exclude_subdir_names,
+    get_scan_project_dirs,
     get_index_heartbeat_path,
     get_lock_path,
     get_periodic_rescan_s,
@@ -158,6 +161,7 @@ from scry.config import (
     get_watch_exclude_subdir_names,
     get_watch_track_tree_dirs,
 )
+from scry.service.body_guard import is_ignored
 from scry.service.surface import handle_file_deletion, handle_subtree_deletion, reindex_file
 
 
@@ -316,6 +320,30 @@ class _Handler(FileSystemEventHandler):
     def __init__(self, watcher: "ScryWatcher") -> None:
         self.watcher = watcher
 
+    def skip_dir(self, path: str) -> bool:
+        """True if the folder at *path* gets no inotify watch."""
+        w = self.watcher
+        name = os.path.basename(path)
+        if name.startswith(".") or name in EXCLUDED_DIRS:
+            return True
+        if name in w._exclude_subdir_names or name in w._scan_names:
+            return True
+        try:
+            rel = Path(path).relative_to(w.project_root).as_posix()
+        except ValueError:
+            return False
+        if any(rel == d or rel.startswith(d + "/") for d in w._exclude_dirs):
+            return True
+        inside_linked = w._linked_child(rel) is not None
+        if os.path.islink(path):
+            # A linked project is watched by _schedule_for_symlink, through
+            # its link path.  Links inside one are not followed (the sweep
+            # does not follow them), and a link back into this project would
+            # give a folder that is already watched a second name.
+            if inside_linked or w._is_project_link(rel) or w._points_inside(path):
+                return True
+        return inside_linked and is_ignored(rel + "/", w.project_root, w._project_dirs)
+
     def _excluded(self, path: str) -> bool:
         try:
             rel = Path(path).relative_to(self.watcher.project_root)
@@ -323,6 +351,15 @@ class _Handler(FileSystemEventHandler):
             return True  # outside project root — exclude
         # Exclude by directory component name or leading-dot prefix.
         if any(p in EXCLUDED_DIRS or p.startswith(".") for p in rel.parts):
+            return True
+        # Folders the scan prunes, and a linked project's ignored files.
+        if self.watcher._scan_names and any(
+            p in self.watcher._scan_names for p in rel.parts[:-1]
+        ):
+            return True
+        if self.watcher._linked_child(rel.as_posix()) is not None and is_ignored(
+            rel.as_posix(), self.watcher.project_root, self.watcher._project_dirs
+        ):
             return True
         # Never react to the index's own DB or sidecars, whatever the path to
         # them looks like (a symlinked .scry has no dot part in its real path).
@@ -523,6 +560,12 @@ class ScryWatcher:
             )
         else:
             self._exclude_subdir_names = frozenset(exclude_subdir_names)
+        # Folders the scan already prunes (scan_exclude_subdir_names, opt-in)
+        # get no watch either.  scan_project_dirs (opt-in) marks folders whose
+        # children are linked projects: each is watched through its link path
+        # and follows its own ignore files, as the scan does.
+        self._scan_names: frozenset = get_scan_exclude_subdir_names(self.project_root)
+        self._project_dirs: frozenset = get_scan_project_dirs(self.project_root)
         # Track-tree dirs (v0.49.0): paths that use per-track selective watches.
         # For each listed dir, _setup_track_tree_watches() registers targeted
         # watches on track roots, reports/, and inbox/ — never .instances/ or
@@ -557,7 +600,8 @@ class ScryWatcher:
         self.cold_scan_thread: Optional[threading.Thread] = None
         # Serial write queue (v0.30.0 — priority-based since v0.40.0).
         # Items are 3-tuples: (priority, seq, (kind, path_str)).
-        # priority 0 = rescan + sentinel (high priority); priority 1 = modify/delete.
+        # priority 0 = rescan + sentinel (high priority); priority 1 = modify/delete;
+        # priority 2 = the periodic sweep's writes, so file events go first.
         # seq is a monotonic counter that breaks ties within the same priority (FIFO).
         # Sentinel: (0, seq, None) → writer thread exits.
         # Rescan has priority 0 so it jumps ahead of modify events, ensuring the
@@ -568,6 +612,11 @@ class ScryWatcher:
         # Guards against scheduling more than one pending rescan at a time.
         self._rescan_pending = False
         self._rescan_lock = threading.Lock()
+        # The periodic sweep walks on its own thread and hands its writes to
+        # the writer at the lowest priority.  Guarded by _rescan_lock.
+        self._sweep_thread: Optional[threading.Thread] = None
+        self._sweep_running = False
+        self._last_sweep_time: float = time.monotonic() - _RESCAN_COOLDOWN_S
         # Path to the index-activity heartbeat file (set in start()).
         self._index_hb_path: Optional[Path] = None
         # Overflow recovery (v0.35.0).
@@ -589,6 +638,26 @@ class ScryWatcher:
             else max(0, int(periodic_rescan_s))
         )
         self._periodic_rescan_timer: Optional[threading.Timer] = None
+
+    def _is_project_link(self, rel: str) -> bool:
+        """True if *rel* is a direct child of a scan_project_dirs entry."""
+        return rel.rpartition("/")[0] in self._project_dirs
+
+    def _linked_child(self, rel: str) -> Optional[str]:
+        """The scan_project_dirs child that *rel* lies inside, else None."""
+        for pd in self._project_dirs:
+            if rel.startswith(pd + "/"):
+                name, sep, _rest = rel[len(pd) + 1 :].partition("/")
+                if sep:
+                    return f"{pd}/{name}"
+        return None
+
+    def _points_inside(self, link: str) -> bool:
+        """True if the symlink resolves to a folder inside the project."""
+        try:
+            return Path(link).resolve().is_relative_to(self.project_root.resolve())
+        except OSError:
+            return False
 
     def _schedule_watches(self, handler: "_Handler") -> None:
         """Register inotify watches on the project tree.
@@ -637,6 +706,14 @@ class ScryWatcher:
             """True if rel is a strict ancestor of any excluded dir."""
             return any(e.startswith(rel + "/") for e in exc_dirs)
 
+        def _pruned(d: Path) -> bool:
+            """A file, or a dependency folder.  exclude_dirs matches are
+            left to the caller, which logs them."""
+            if not d.is_dir():
+                return True
+            rel = d.relative_to(self.project_root).as_posix()
+            return handler.skip_dir(str(d)) and not _path_is_excluded(rel)
+
         # Watch project root non-recursively (top-level files like wake.md).
         try:
             self._observer.schedule(handler, str(self.project_root), recursive=False)
@@ -651,7 +728,7 @@ class ScryWatcher:
         # exclude_dirs=["agent/runtime/tracks"] where we still want recursive
         # watches on agent/design/, agent/lessons/, etc.
         for d1 in sorted(self.project_root.iterdir()):
-            if not d1.is_dir() or d1.name.startswith("."):
+            if _pruned(d1):
                 continue
             rel1 = d1.name  # depth-1 relative path
             if _path_is_excluded(rel1):
@@ -682,7 +759,7 @@ class ScryWatcher:
                     file=sys.stderr,
                 )
             for d2 in sorted(d1.iterdir()):
-                if not d2.is_dir() or d2.name.startswith("."):
+                if _pruned(d2):
                     continue
                 rel2 = f"{rel1}/{d2.name}"  # depth-2 relative path
                 if _path_is_excluded(rel2):
@@ -714,7 +791,7 @@ class ScryWatcher:
                         file=sys.stderr,
                     )
                 for d3 in sorted(d2.iterdir()):
-                    if not d3.is_dir() or d3.name.startswith("."):
+                    if _pruned(d3):
                         continue
                     rel3 = f"{rel2}/{d3.name}"
                     if _path_is_excluded(rel3):
@@ -805,20 +882,19 @@ class ScryWatcher:
         ``agent/projects`` from ``exclude_dirs`` prevents both the depth-2
         watch in ``_schedule_watches()`` and this symlink-observer setup.
         """
-        projects_dir = self.project_root / "agent" / "projects"
-        if not projects_dir.is_dir():
-            return
-        # Skip if the projects directory itself is in exclude_dirs.
-        if self._exclude_dirs:
-            projects_rel = "agent/projects"
+        for projects_rel in sorted({"agent/projects"} | set(self._project_dirs)):
+            projects_dir = self.project_root / projects_rel
+            if not projects_dir.is_dir():
+                continue
+            # Skip if the projects directory itself is in exclude_dirs.
             if any(
                 projects_rel == e or projects_rel.startswith(e + "/")
                 for e in self._exclude_dirs
             ):
-                return
-        for entry in projects_dir.iterdir():
-            if entry.is_symlink() and entry.is_dir():
-                self._schedule_for_symlink(str(entry))
+                continue
+            for entry in projects_dir.iterdir():
+                if entry.is_symlink() and entry.is_dir():
+                    self._schedule_for_symlink(str(entry))
 
     def _setup_track_tree_watches(self, tree_root: Path) -> None:
         """v0.49.0: Register targeted per-track watches for a track tree dir.
@@ -935,9 +1011,28 @@ class ScryWatcher:
         except (ValueError, OSError):
             pass
 
+        watch_path = str(real_target_path)
+        try:
+            rel = p.relative_to(self.project_root).as_posix()
+        except ValueError:
+            rel = ""
+        if self._linked_child(rel) is not None:
+            return  # a link inside a linked project; the sweep skips it too
+        if self._is_project_link(rel) and isinstance(
+            self._observer, SingleFdInotifyObserver
+        ):
+            # A linked project listed by scan_project_dirs: watch it through
+            # the link, so events carry the path the index uses.  (Watching
+            # the target gives paths outside the project, which are dropped.)
+            if self._points_inside(symlink_path) or any(
+                rel == e or rel.startswith(e + "/") for e in self._exclude_dirs
+            ):
+                return
+            watch_path = symlink_path
+
         try:
             watch = self._observer.schedule(
-                _Handler(self), str(real_target_path), recursive=True
+                _Handler(self), watch_path, recursive=True
             )
         except OSError as exc:
             # inotify watch limit or other OS resource exhaustion.
@@ -1001,6 +1096,9 @@ class ScryWatcher:
             self._observer = None
         self._debouncer.shutdown()
         self._delete_debouncer.shutdown()
+        if self._sweep_thread is not None:
+            self._sweep_thread.join(timeout=5)
+            self._sweep_thread = None
         # Signal the writer thread to exit and wait for it.
         if self._writer_thread is not None:
             self._write_queue.put((0, next(self._write_seq), None))  # sentinel
@@ -1174,18 +1272,54 @@ class ScryWatcher:
         return roots
 
     def _schedule_sweep(self) -> None:
-        """Enqueue a periodic stat-sweep (priority 0, shares the rescan guard).
+        """Start a periodic stat-sweep unless one is running or just ran.
 
-        Uses the same ``_rescan_pending`` flag and cooldown as
-        ``_schedule_rescan()`` so a sweep never stacks on a full rescan.
+        The walk runs on its own thread with a read-only connection; only the
+        writes go through the writer queue, behind any file event.  (Running
+        the whole sweep on the writer held new files back for its duration.)
         """
         with self._rescan_lock:
-            if self._rescan_pending:
+            if self._sweep_running or self._rescan_pending or self._stopped:
                 return
-            if time.monotonic() - self._last_rescan_time < _RESCAN_COOLDOWN_S:
+            last = max(self._last_rescan_time, self._last_sweep_time)
+            if time.monotonic() - last < _RESCAN_COOLDOWN_S:
                 return
-            self._rescan_pending = True
-        self._write_queue.put((0, next(self._write_seq), ("sweep", "")))
+            self._sweep_running = True
+            self._sweep_thread = threading.Thread(
+                target=self._plan_sweep, daemon=True, name="scry-sweep"
+            )
+            self._sweep_thread.start()
+
+    def _plan_sweep(self) -> None:
+        """Sweep thread: walk and compare, then queue the writes."""
+        from scry.service.sweep import SweepApply, plan_sweep
+
+        started = time.monotonic()
+        try:
+            conn = get_db_readonly(self.db_path)
+            try:
+                plan = plan_sweep(
+                    conn,
+                    self.project_root,
+                    self._sweep_roots(),
+                    should_stop=lambda: self._stopped,
+                )
+            finally:
+                conn.close()
+            apply = SweepApply(self.project_root, plan)
+            for step in apply.steps():
+                self._write_queue.put((2, next(self._write_seq), ("sweep_step", step)))
+            self._write_queue.put(
+                (2, next(self._write_seq), ("sweep_done", (apply, started)))
+            )
+        except Exception as exc:
+            print(f"[scry watcher] error planning sweep: {exc}", file=sys.stderr)
+            self._finish_sweep()
+
+    def _finish_sweep(self) -> None:
+        with self._rescan_lock:
+            self._sweep_running = False
+            self._last_sweep_time = time.monotonic()
 
     def _write_index_heartbeat(self) -> None:
         """Write the index-activity heartbeat file (ISO-8601 UTC timestamp).
@@ -1257,15 +1391,12 @@ class ScryWatcher:
                         # path_str is already a relative prefix (ends with /)
                         handle_subtree_deletion(conn, path_str)
                         self._write_index_heartbeat()
-                    elif kind == "sweep":
-                        from scry.service.sweep import sweep as _sweep
+                    elif kind == "sweep_step":
+                        path_str(conn)
+                    elif kind == "sweep_done":
+                        _apply, _t0 = path_str
                         try:
-                            _t0 = time.monotonic()
-                            _res = _sweep(
-                                conn,
-                                self.project_root,
-                                self._sweep_roots(),
-                            )
+                            _res = _apply.counts()
                             print(
                                 f"[scry watcher] sweep complete: "
                                 f"{_res['checked']} checked, {_res['changed']} changed, "
@@ -1276,9 +1407,7 @@ class ScryWatcher:
                             if _res["changed"]:
                                 self._write_index_heartbeat()
                         finally:
-                            with self._rescan_lock:
-                                self._rescan_pending = False
-                                self._last_rescan_time = time.monotonic()
+                            self._finish_sweep()
                     elif kind == "rescan":
                         from scry.service.surface import surface
                         _n_overflow = self._overflow_count
@@ -1321,8 +1450,9 @@ class ScryWatcher:
                         except Exception:
                             pass
                         conn = get_db(self.db_path)
+                    what = path_str if isinstance(path_str, str) else ""
                     print(
-                        f"[scry watcher] error processing {kind}:{path_str!r}: {exc}",
+                        f"[scry watcher] error processing {kind}:{what!r}: {exc}",
                         file=sys.stderr,
                     )
                 finally:
@@ -1334,8 +1464,12 @@ class ScryWatcher:
         """Block until all queued events have been processed.
 
         Useful in tests: call after modifying files to ensure the writer
-        thread has indexed them before making assertions.
+        thread has indexed them before making assertions.  A sweep that is
+        still walking is waited for first.
         """
+        thread = self._sweep_thread
+        if thread is not None:
+            thread.join()
         self._write_queue.join()
 
     def cold_scan(self) -> None:

@@ -126,6 +126,26 @@ def _inotify_rm_watch(fd: int, wd: int) -> None:
         raise OSError(err, os.strerror(err), f"inotify_rm_watch(wd={wd})")
 
 
+def _skip_dir(handler: Any, path: str) -> bool:
+    """True if *path* gets no watch: a dot folder, or one the handler refuses."""
+    if os.path.basename(path).startswith("."):
+        return True
+    skip = getattr(handler, "skip_dir", None)
+    if skip is None:
+        return False
+    try:
+        return bool(skip(path))
+    except Exception:
+        return False
+
+
+def _same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Minimal event objects — same interface as watchdog's FileSystemEvent
 # ---------------------------------------------------------------------------
@@ -314,6 +334,13 @@ class SingleFdInotifyObserver:
             )
             return -1
         with self._lock:
+            prior = self._wd_info.get(wd)
+            if prior is not None and prior[0] != path:
+                # One folder, one wd.  Reached by a second path (a symlink),
+                # it keeps the first; after a rename it takes the new one.
+                if _same_dir(prior[0], path):
+                    return -1
+                self._path_to_wd.pop(prior[0], None)
             self._wd_info[wd] = (path, handler, recursive_root, iwatch)
             self._path_to_wd[path] = wd
         return wd
@@ -322,8 +349,11 @@ class SingleFdInotifyObserver:
         """Walk existing subdirectories of root and register non-recursive watches."""
         try:
             for dirpath, dirnames, _ in os.walk(root):
-                # Skip dot directories in-place (also prunes walk)
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                # Prune skipped folders in-place (also prunes the walk)
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not _skip_dir(handler, os.path.join(dirpath, d))
+                ]
                 for d in dirnames:
                     subdir = os.path.join(dirpath, d)
                     wd = self._add_wd(subdir, handler, recursive_root=True, iwatch=iwatch)
@@ -344,6 +374,8 @@ class SingleFdInotifyObserver:
         is added before that directory is listed, so a file cannot slip
         between the two.
         """
+        if _skip_dir(handler, dir_path):
+            return
         wd = self._add_wd(dir_path, handler, recursive_root=True, iwatch=iwatch)
         if wd < 0:
             return
@@ -356,6 +388,8 @@ class SingleFdInotifyObserver:
         excluded = getattr(handler, "_excluded", None)
 
         def _skip(path: str) -> bool:
+            if _skip_dir(handler, path):
+                return True
             if excluded is None:
                 return False
             try:
@@ -368,7 +402,7 @@ class SingleFdInotifyObserver:
                 kept = []
                 for d in dirnames:
                     sub = os.path.join(dirpath, d)
-                    if d.startswith(".") or _skip(sub):
+                    if _skip(sub):
                         continue
                     kept.append(d)
                     wd = self._add_wd(sub, handler, recursive_root=True, iwatch=iwatch)
