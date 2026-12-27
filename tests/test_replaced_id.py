@@ -8,11 +8,14 @@ minted id.  scry indexed the new id and left the old row live
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 from scry.service.migration import run_migrations
 from scry.service.surface import reindex_file, surface
+from scry.service.sweep import sweep
 
 OLD_ID = "code.replaced~PENDING"
 NEW_ID = "code.replaced~cccccccc"
@@ -128,3 +131,41 @@ def test_surface_heals_replaced_id_left_by_older_scry(tmp_path: Path) -> None:
     surface(c, project_root=project, force=False)
     assert _live(c, "m.py") == [NEW_ID]
     c.close()
+
+
+def _bump(f: Path, seconds: int) -> None:
+    os.utime(f, (time.time() + seconds, time.time() + seconds))
+
+
+def test_sweep_does_not_revive_replaced_id(tmp_path: Path) -> None:
+    project, c = _project(tmp_path)
+    f = project / "tr" / "m.py"
+    f.parent.mkdir()
+    f.write_text(_entry(OLD_ID), encoding="utf-8")
+    sweep(c, project, ["tr"])
+    assert _live(c, "tr/m.py") == [OLD_ID]
+
+    f.write_text(_entry(NEW_ID, "complete"), encoding="utf-8")
+    _bump(f, 5)
+    assert sweep(c, project, ["tr"])["healed"] == 0
+    assert _live(c, "tr/m.py") == [NEW_ID]
+    assert sweep(c, project, ["tr"])["healed"] == 0
+    assert _live(c, "tr/m.py") == [NEW_ID]
+
+
+def test_sweep_keeps_watcher_retirement_and_heals_id_in_file(tmp_path: Path) -> None:
+    project, c = _project(tmp_path)
+    f = project / "tr" / "m.py"
+    f.parent.mkdir()
+    f.write_text(_entry(OLD_ID), encoding="utf-8")
+    reindex_file(c, f, project)
+    f.write_text(_entry(NEW_ID, "complete"), encoding="utf-8")
+    reindex_file(c, f, project)  # the watcher's path retires OLD_ID
+    sweep(c, project, ["tr"])
+    assert _live(c, "tr/m.py") == [NEW_ID]
+
+    # A row flagged by mistake, whose id the file holds, still heals.
+    c.execute("UPDATE scry__doc SET missing_since = 'x' WHERE id = ?", (NEW_ID,))
+    c.commit()
+    assert sweep(c, project, ["tr"])["healed"] == 1
+    assert _live(c, "tr/m.py") == [NEW_ID]

@@ -4,6 +4,17 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.15] - 2026-12-27
+
+### Fixed
+
+- The periodic sweep cleared `missing_since` on any flagged row whose file
+  was on disk, so a row retired because its id was replaced (a placeholder
+  swapped for a minted id) came back live in the same sweep, undoing the
+  0.52.11 fix in a running daemon. The sweep now clears the flag only while
+  the file still holds the id. Rows revived this way stay live until a
+  `surface`, which retires them.
+
 ## [0.52.14] - 2026-12-26
 
 ### Fixed
