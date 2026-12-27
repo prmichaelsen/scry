@@ -173,6 +173,29 @@ def test_flush_waits_for_the_whole_sweep(tmp_path):
         w.stop()
 
 
+def test_every_sweep_runs_on_the_same_thread(tmp_path, monkeypatch):
+    """A new thread per sweep grew the daemon's memory with each one."""
+    project = _project(tmp_path)
+    used: list[int] = []
+    real = sweep_mod._load_cache
+
+    def _record(conn):
+        used.append(threading.get_ident())
+        return real(conn)
+
+    monkeypatch.setattr(sweep_mod, "_load_cache", _record)
+    w = ScryWatcher(project_root=project, db_path=_db(tmp_path), periodic_rescan_s=0)
+    try:
+        w.start(run_cold_scan=False)
+        for _ in range(3):
+            w._last_sweep_time = w._last_rescan_time = -1e9
+            w._schedule_sweep()
+            w.flush()
+        assert len(used) == 3 and len(set(used)) == 1
+    finally:
+        w.stop()
+
+
 # ----------------------------------------------------------------- change 2
 
 _LINKED_CONFIG = (

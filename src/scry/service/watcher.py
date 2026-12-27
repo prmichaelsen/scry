@@ -95,6 +95,7 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -614,7 +615,11 @@ class ScryWatcher:
         self._rescan_lock = threading.Lock()
         # The periodic sweep walks on its own thread and hands its writes to
         # the writer at the lowest priority.  Guarded by _rescan_lock.
-        self._sweep_thread: Optional[threading.Thread] = None
+        # One thread for every sweep: glibc gives a new thread its own heap
+        # arena, and each keeps the size of the sweep it served (a new thread
+        # per sweep grew the daemon by 13 MB a minute on an 86k-file project).
+        self._sweep_pool: Optional[ThreadPoolExecutor] = None
+        self._sweep_future: Optional[Future] = None
         self._sweep_running = False
         self._last_sweep_time: float = time.monotonic() - _RESCAN_COOLDOWN_S
         # Path to the index-activity heartbeat file (set in start()).
@@ -1109,9 +1114,11 @@ class ScryWatcher:
             self._observer = None
         self._debouncer.shutdown()
         self._delete_debouncer.shutdown()
-        if self._sweep_thread is not None:
-            self._sweep_thread.join(timeout=5)
-            self._sweep_thread = None
+        if self._sweep_pool is not None:
+            # A walk in progress sees _stopped and returns at once.
+            self._sweep_pool.shutdown(wait=True, cancel_futures=True)
+            self._sweep_pool = None
+            self._sweep_future = None
         # Signal the writer thread to exit and wait for it.
         if self._writer_thread is not None:
             self._write_queue.put((0, next(self._write_seq), None))  # sentinel
@@ -1298,10 +1305,9 @@ class ScryWatcher:
             if time.monotonic() - last < _RESCAN_COOLDOWN_S:
                 return
             self._sweep_running = True
-            self._sweep_thread = threading.Thread(
-                target=self._plan_sweep, daemon=True, name="scry-sweep"
-            )
-            self._sweep_thread.start()
+            if self._sweep_pool is None:
+                self._sweep_pool = ThreadPoolExecutor(1, thread_name_prefix="scry-sweep")
+            self._sweep_future = self._sweep_pool.submit(self._plan_sweep)
 
     def _plan_sweep(self) -> None:
         """Sweep thread: walk and compare, then queue the writes."""
@@ -1480,9 +1486,9 @@ class ScryWatcher:
         thread has indexed them before making assertions.  A sweep that is
         still walking is waited for first.
         """
-        thread = self._sweep_thread
-        if thread is not None:
-            thread.join()
+        sweeping = self._sweep_future
+        if sweeping is not None:
+            sweeping.result()
         self._write_queue.join()
 
     def cold_scan(self) -> None:
