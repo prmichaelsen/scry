@@ -286,3 +286,30 @@ def test_a_link_back_into_the_project_keeps_the_real_path(tmp_path):
         assert _wait(db_path, "real") == "docs/sub/r.md"
     finally:
         w.stop()
+
+
+@linux_only
+@pytest.mark.parametrize("respect", [True, False])
+def test_respect_ignore_files_is_opt_in(tmp_path, respect):
+    config = '[watch]\nscan_project_dirs = ["agent/projects"]\n'
+    if respect:
+        config += "respect_ignore_files = true\n"
+    project = _project(tmp_path, config)
+    (project / ".gitignore").write_text("agent/projects/\nout-dir/\n*.tmp.md\n")
+    (project / "out-dir").mkdir()
+    (project / "agent" / "projects" / "plain").mkdir(parents=True)
+    db_path = _db(tmp_path)
+    w = ScryWatcher(project_root=project, db_path=db_path, periodic_rescan_s=0)
+    try:
+        w.start(run_cold_scan=False)
+        _w(project / "out-dir" / "o.md", _doc("outdir"))
+        _w(project / "docs" / "a.tmp.md", _doc("tmpfile"))
+        _w(project / "agent" / "projects" / "plain" / "p.md", _doc("plain"))
+        assert _wait(db_path, "plain") == "agent/projects/plain/p.md"
+        time.sleep(0.4)
+        w.flush()
+        indexed = [n for n in ("outdir", "tmpfile") if _path_of(db_path, n)]
+        assert indexed == ([] if respect else ["outdir", "tmpfile"])
+        assert ("out-dir" in _watched(w, project)) is (not respect)
+    finally:
+        w.stop()

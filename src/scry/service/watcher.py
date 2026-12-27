@@ -159,6 +159,7 @@ from scry.config import (
     scry_data_dir_real,
     get_watch_exclude_filenames,
     get_watch_exclude_subdir_names,
+    get_watch_respect_ignore_files,
     get_watch_track_tree_dirs,
 )
 from scry.service.body_guard import is_ignored
@@ -342,7 +343,7 @@ class _Handler(FileSystemEventHandler):
             # give a folder that is already watched a second name.
             if inside_linked or w._is_project_link(rel) or w._points_inside(path):
                 return True
-        return inside_linked and is_ignored(rel + "/", w.project_root, w._project_dirs)
+        return w._ignored_event(rel, is_dir=True)
 
     def _excluded(self, path: str) -> bool:
         try:
@@ -357,9 +358,7 @@ class _Handler(FileSystemEventHandler):
             p in self.watcher._scan_names for p in rel.parts[:-1]
         ):
             return True
-        if self.watcher._linked_child(rel.as_posix()) is not None and is_ignored(
-            rel.as_posix(), self.watcher.project_root, self.watcher._project_dirs
-        ):
+        if self.watcher._ignored_event(rel.as_posix()):
             return True
         # Never react to the index's own DB or sidecars, whatever the path to
         # them looks like (a symlinked .scry has no dot part in its real path).
@@ -566,6 +565,7 @@ class ScryWatcher:
         # and follows its own ignore files, as the scan does.
         self._scan_names: frozenset = get_scan_exclude_subdir_names(self.project_root)
         self._project_dirs: frozenset = get_scan_project_dirs(self.project_root)
+        self._respect_ignore: bool = get_watch_respect_ignore_files(self.project_root)
         # Track-tree dirs (v0.49.0): paths that use per-track selective watches.
         # For each listed dir, _setup_track_tree_watches() registers targeted
         # watches on track roots, reports/, and inbox/ — never .instances/ or
@@ -651,6 +651,23 @@ class ScryWatcher:
                 if sep:
                     return f"{pd}/{name}"
         return None
+
+    def _ignored_event(self, rel: str, is_dir: bool = False) -> bool:
+        """True if the ignore files rule *rel* out of live indexing.
+
+        Always inside a linked project; elsewhere only with
+        respect_ignore_files.  A scan_project_dirs folder and its children are
+        never ruled out by the parent's ignore files (the parent usually
+        ignores the whole folder).
+        """
+        if self._linked_child(rel) is None:
+            if not self._respect_ignore:
+                return False
+            if rel in self._project_dirs or self._is_project_link(rel):
+                return False
+        return is_ignored(
+            rel + "/" if is_dir else rel, self.project_root, self._project_dirs
+        )
 
     def _points_inside(self, link: str) -> bool:
         """True if the symlink resolves to a folder inside the project."""
