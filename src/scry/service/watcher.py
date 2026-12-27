@@ -103,6 +103,7 @@ from typing import Any, Optional
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from scry.service.write_retry import WriteRetry
 from scry.service._inotify_observer import AVAILABLE as _INOTIFY_AVAILABLE
 from scry.service._inotify_observer import SingleFdInotifyObserver
 
@@ -201,6 +202,9 @@ _OVERFLOW_BACKOFF_S: float = 10.0
 # has elapsed.  Prevents perpetual back-to-back rescans from starving modify
 # events when overflows recur during a rescan window.
 _RESCAN_COOLDOWN_S: float = 30.0
+
+# An event slower than this is logged, so a late file can be explained.
+_SLOW_EVENT_S = 2.0
 
 
 class LockFile:
@@ -590,6 +594,12 @@ class ScryWatcher:
         self._observer: Optional[Observer] = None
         self._debouncer = _Debouncer(debounce_ms, self._enqueue_modify)
         self._delete_debouncer = _Debouncer(debounce_ms, self._enqueue_delete)
+        # Events whose write failed on a locked database go back on the queue.
+        self._retry = WriteRetry(
+            lambda kind, path: self._write_queue.put(
+                (1, next(self._write_seq), (kind, path))
+            )
+        )
         self._stopped = False
         # DR11: symlink watches — maps symlink_abs_path -> (resolved_target_str, watchdog.Watch)
         # Uses self._observer.schedule() instead of separate Observer instances so all
@@ -1114,6 +1124,7 @@ class ScryWatcher:
             self._observer = None
         self._debouncer.shutdown()
         self._delete_debouncer.shutdown()
+        self._retry.stop()
         if self._sweep_pool is not None:
             # A walk in progress sees _stopped and returns at once.
             self._sweep_pool.shutdown(wait=True, cancel_futures=True)
@@ -1377,6 +1388,7 @@ class ScryWatcher:
                     self._write_queue.task_done()
                     break
                 kind, path_str = item
+                started = time.monotonic()
                 try:
                     if kind == "modify":
                         # Priority queue ensures the rescan (priority 0) runs
@@ -1399,6 +1411,7 @@ class ScryWatcher:
                     elif kind == "delete":
                         if Path(path_str).is_file():
                             # Recreated while the delete sat in the queue.
+                            self._retry.done(kind, path_str)
                             continue
                         try:
                             rel = str(Path(path_str).relative_to(self.project_root))
@@ -1408,8 +1421,13 @@ class ScryWatcher:
                             pass
                     elif kind == "subtree_delete":
                         # path_str is already a relative prefix (ends with /)
-                        handle_subtree_deletion(conn, path_str)
-                        self._write_index_heartbeat()
+                        # A retried one may be stale: the folder can be back.
+                        if not (
+                            self._retry.is_retry(kind, path_str)
+                            and (self.project_root / path_str).is_dir()
+                        ):
+                            handle_subtree_deletion(conn, path_str)
+                            self._write_index_heartbeat()
                     elif kind == "sweep_step":
                         path_str(conn)
                     elif kind == "sweep_done":
@@ -1448,6 +1466,8 @@ class ScryWatcher:
                             with self._rescan_lock:
                                 self._rescan_pending = False
                                 self._last_rescan_time = time.monotonic()
+                    if isinstance(path_str, str):
+                        self._retry.done(kind, path_str)
                 except Exception as exc:
                     # Reset the connection after any error so the writer loop
                     # can continue processing subsequent events.
@@ -1470,11 +1490,19 @@ class ScryWatcher:
                             pass
                         conn = get_db(self.db_path)
                     what = path_str if isinstance(path_str, str) else ""
-                    print(
-                        f"[scry watcher] error processing {kind}:{what!r}: {exc}",
-                        file=sys.stderr,
-                    )
+                    if not self._retry.failed(kind, what, exc):
+                        print(
+                            f"[scry watcher] error processing {kind}:{what!r}: {exc}",
+                            file=sys.stderr,
+                        )
                 finally:
+                    took = time.monotonic() - started
+                    if took >= _SLOW_EVENT_S and isinstance(path_str, str):
+                        print(
+                            f"[scry watcher] slow {kind}:{path_str!r} took "
+                            f"{took:.1f}s, {self._write_queue.qsize()} queued",
+                            file=sys.stderr,
+                        )
                     self._write_queue.task_done()
         finally:
             conn.close()
