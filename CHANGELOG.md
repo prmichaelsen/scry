@@ -4,6 +4,20 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.17] - 2026-12-27
+
+### Fixed
+
+- A file event whose index write failed with "database is locked" or "busy"
+  was dropped until the next sweep. The watcher now queues it again after 1,
+  5 and 15 seconds, then logs the path and leaves it to the sweep.
+
+### Added
+
+- The watcher logs any event that takes 2 seconds or more, with the number of
+  events queued behind it, and any run of 8 seconds or more in which the
+  write queue never emptied, with the number of events of each kind.
+
 ## [0.52.16] - 2026-12-27
 
 ### Added
