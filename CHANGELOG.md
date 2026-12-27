@@ -6,6 +6,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.52.16] - 2026-12-27
 
+### Added
+
+- `[watch] respect_ignore_files = true`: the watcher applies `.gitignore` and
+  `.scryignore` as `surface` and the sweep do. An ignored folder gets no
+  watch and an event for an ignored file is not indexed. Off by default.
+
 ### Changed
 
 - The periodic sweep no longer holds up new files. It ran whole on the one
