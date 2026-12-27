@@ -19,7 +19,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writer thread, so a file saved during a sweep waited for it to end (10 s
   typical, over 100 s at worst on a large project). The walk and comparison
   now run on their own thread with a read-only connection, and only the
-  writes go to the writer, in small steps behind any file event.
+  writes go to the writer, in small steps behind any file event. One thread
+  serves every sweep, so memory stays flat.
 - Dependency folders (`node_modules`, `dist`, `.venv`, `__pycache__`, dot
   folders) no longer get an inotify watch. Their events were already
   dropped. For projects that set `scan_exclude_subdir_names`, the folders it
