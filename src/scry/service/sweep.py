@@ -17,15 +17,23 @@ inotify watch is indexed within one interval -- at a fraction of the cost:
 It prunes the same things ``surface()`` prunes (dot-directories,
 ``EXCLUDED_DIRS``, ``scan_exclude_dirs``, ``exclude_filenames``) and does
 not follow directory symlinks.  It does not ``resolve()`` anything.
+
+The work is split in two so that the daemon's single writer thread is not
+held for the length of a sweep.  ``plan_sweep()`` walks and compares and
+writes nothing; ``SweepApply.steps()`` yields the writes as small units that
+the writer runs between file events.  Each step re-reads the disk, because
+events may have been indexed since the plan was made.  ``sweep()`` runs
+both in the calling thread.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from scry.config import (
     EXCLUDED_DIRS,
@@ -39,7 +47,9 @@ from scry.config import (
     get_watch_exclude_filenames,
 )
 
-_BATCH_SIZE = 50
+# Sizes of one writer step.  A file event waits behind at most one step.
+_FILE_STEP = 5
+_ROW_STEP = 50
 
 
 def _load_cache(conn: sqlite3.Connection) -> dict[str, float]:
@@ -88,20 +98,28 @@ def _ignored(fp: Path, root: Path, spec_cache: dict[Path, tuple[Any, Any]]) -> b
         d = d.parent
 
 
-def sweep(
+@dataclass
+class SweepPlan:
+    """What one sweep found to write.  Making it writes nothing."""
+
+    checked: int = 0
+    changed: list[str] = field(default_factory=list)  # paths from the project root
+    missing: list[tuple[str, str]] = field(default_factory=list)  # (doc id, path)
+    heal: list[tuple[str, str]] = field(default_factory=list)  # (doc id, path)
+    gone_rows: list[str] = field(default_factory=list)
+
+
+def plan_sweep(
     conn: sqlite3.Connection,
     project_root: Path,
     roots: Iterable[str],
-) -> dict[str, int]:
-    """Index changed files under *roots* (paths relative to *project_root*).
+    should_stop: "Callable[[], bool] | None" = None,
+) -> SweepPlan:
+    """Find what changed under *roots* (paths relative to *project_root*).
 
-    Returns counts: ``checked``, ``changed``, ``flagged_missing``, ``healed``,
-    ``rows_pruned``.
+    Only reads: *conn* may be read-only.
     """
     root = Path(project_root)
-    body_cfg = get_body_config(root)
-    scopes = get_marker_scopes(root)
-    lf_cfg = get_link_fix_config(root)
     scan_excl = get_scan_exclude_dirs(root)
     scan_names = get_scan_exclude_subdir_names(root)
     project_dirs = get_scan_project_dirs(root)
@@ -110,16 +128,12 @@ def sweep(
     cache = _load_cache(conn)
     row_paths = _row_paths(conn)
 
-    from scry.service.surface import (
-        _file_doc_ids,
-        prune_gone_file_rows,
-        reindex_file,
-    )
+    from scry.service.surface import _file_doc_ids, _file_is_gone
 
+    plan = SweepPlan()
     root_s = str(root)
     visited: set[str] = set()
     spec_cache: dict[Path, tuple[Any, Any]] = {}
-    checked = changed = pending = 0
     swept_prefixes: list[str] = []
 
     def _is_scan_excluded(rel: str) -> bool:
@@ -152,6 +166,8 @@ def sweep(
         swept_prefixes.append(top)
         stack = [top]
         while stack:
+            if should_stop is not None and should_stop():
+                return SweepPlan()
             rel_dir = stack.pop()
             try:
                 it = os.scandir(os.path.join(root_s, rel_dir))
@@ -184,101 +200,165 @@ def sweep(
                         mtime = entry.stat().st_mtime
                     except OSError:
                         continue
-                    checked += 1
+                    plan.checked += 1
                     visited.add(rel)
                     if cache.get(rel) == mtime:
                         continue
-                    fp = root / rel
-                    if _ignored(fp, floor, spec_cache):
+                    if _ignored(root / rel, floor, spec_cache):
                         continue
-                    try:
-                        reindex_file(
-                            conn,
-                            fp,
-                            root,
-                            _commit=False,
-                            _body_config=body_cfg,
-                            _marker_scopes=scopes,
-                            _link_fix_config=lf_cfg,
-                        )
-                        # mtime stub, stored as str() so float(str(x)) == x
-                        # (same convention as surface()).
-                        conn.execute(
-                            """INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
-                               VALUES (?, NULL, '', '', ?)
-                               ON CONFLICT(path) DO UPDATE SET last_modified = excluded.last_modified""",
-                            (rel, str(mtime)),
-                        )
-                    except Exception:
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        pending = 0
-                        continue
-                    changed += 1
-                    pending += 1
-                    if pending >= _BATCH_SIZE:
-                        conn.commit()
-                        pending = 0
+                    plan.changed.append(rel)
 
-    # Flag docs under swept roots whose file is gone (soft delete, as surface()).
-    flagged = 0
-    now = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for prefix in swept_prefixes:
-        try:
-            rows = conn.execute(
-                "SELECT id, current_path FROM scry__doc "
-                "WHERE missing_since IS NULL AND current_path LIKE ?",
-                (prefix + "/%",),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            continue
-        for r in rows:
-            cp = r[1]
-            if cp and cp not in visited and not os.path.exists(os.path.join(root_s, cp)):
-                conn.execute(
-                    "UPDATE scry__doc SET missing_since = ? WHERE id = ?", (now, r[0])
-                )
-                flagged += 1
-                pending += 1
-    # Heal docs flagged missing whose file is on disk (e.g. flagged by a full
-    # surface() while their tree was scan-excluded; the mtime cache then skips
-    # them, so reindex_file never clears the flag).  Only while the file still
-    # holds the id: a row retired because its id was replaced stays flagged.
-    healed = 0
+    # Docs under swept roots: whose file is gone (to be flagged missing, as
+    # surface() does), and flagged ones whose file is on disk (flagged by a
+    # full surface() while their tree was scan-excluded; the mtime cache then
+    # skips them, so reindex_file never clears the flag).  A flag is cleared
+    # only while the file still holds the id: a row retired because its id was
+    # replaced stays flagged.
+    prefixes = tuple(p + "/" for p in swept_prefixes)
+    try:
+        rows = conn.execute(
+            "SELECT id, current_path, missing_since FROM scry__doc"
+        ).fetchall() if prefixes else []
+    except sqlite3.OperationalError:
+        rows = []
     ids_in_file: dict[str, "set[str] | None"] = {}
-    for prefix in swept_prefixes:
-        try:
-            rows = conn.execute(
-                "SELECT id, current_path FROM scry__doc "
-                "WHERE missing_since IS NOT NULL AND current_path LIKE ?",
-                (prefix + "/%",),
-            ).fetchall()
-        except sqlite3.OperationalError:
+    for r in rows:
+        doc_id, cp, missing_since = r[0], r[1], r[2]
+        if not cp or not cp.startswith(prefixes):
             continue
-        for r in rows:
-            cp = r[1]
-            if cp not in visited:
-                continue
+        if missing_since is None:
+            if cp not in visited and not os.path.exists(os.path.join(root_s, cp)):
+                plan.missing.append((doc_id, cp))
+        elif cp in visited:
             if cp not in ids_in_file:
                 ids_in_file[cp] = _file_doc_ids(root / cp, root)
             ids = ids_in_file[cp]
-            if ids is None or r[0] in ids:
-                conn.execute("UPDATE scry__doc SET missing_since = NULL WHERE id = ?", (r[0],))
-                healed += 1
-                pending += 1
-    if pending:
+            if ids is None or doc_id in ids:
+                plan.heal.append((doc_id, cp))
+    # Rows of files that are gone, anywhere in the index (not only under the
+    # swept roots).  Files the walk just saw are known to exist.
+    plan.gone_rows = [
+        p for p in row_paths
+        if p not in visited and _file_is_gone(os.path.join(root_s, p))
+    ]
+    return plan
+
+
+class SweepApply:
+    """The writes of one plan, as steps that each commit on their own."""
+
+    def __init__(self, project_root: Path, plan: SweepPlan) -> None:
+        self.root = Path(project_root)
+        self.plan = plan
+        self.changed = self.flagged_missing = self.healed = self.rows_pruned = 0
+        self._body_cfg = get_body_config(self.root)
+        self._scopes = get_marker_scopes(self.root)
+        self._lf_cfg = get_link_fix_config(self.root)
+
+    def counts(self) -> dict[str, int]:
+        return {
+            "checked": self.plan.checked,
+            "changed": self.changed,
+            "flagged_missing": self.flagged_missing,
+            "healed": self.healed,
+            "rows_pruned": self.rows_pruned,
+        }
+
+    def steps(self) -> "Iterator[Callable[[sqlite3.Connection], None]]":
+        for items, size, apply in (
+            (self.plan.changed, _FILE_STEP, self._index),
+            (self.plan.missing, _ROW_STEP, self._flag),
+            (self.plan.heal, _FILE_STEP, self._heal),
+            (self.plan.gone_rows, _ROW_STEP * 4, self._prune),
+        ):
+            for start in range(0, len(items), size):
+                chunk = items[start : start + size]
+                yield lambda conn, apply=apply, chunk=chunk: apply(conn, chunk)
+
+    def _index(self, conn: sqlite3.Connection, chunk: list) -> None:
+        from scry.service.surface import reindex_file
+
+        done = 0
+        for rel in chunk:
+            fp = self.root / rel
+            try:
+                mtime = fp.stat().st_mtime
+            except OSError:
+                continue
+            try:
+                reindex_file(
+                    conn,
+                    fp,
+                    self.root,
+                    _commit=False,
+                    _body_config=self._body_cfg,
+                    _marker_scopes=self._scopes,
+                    _link_fix_config=self._lf_cfg,
+                )
+                # mtime stub, stored as str() so float(str(x)) == x
+                # (same convention as surface()).
+                conn.execute(
+                    """INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
+                       VALUES (?, NULL, '', '', ?)
+                       ON CONFLICT(path) DO UPDATE SET last_modified = excluded.last_modified""",
+                    (rel, str(mtime)),
+                )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                done = 0
+                continue
+            done += 1
         conn.commit()
-    # Drop rows of files that are gone, anywhere in the index (not only under
-    # the swept roots).  Files the walk just saw are known to exist.
-    pruned = prune_gone_file_rows(
-        conn, root, [p for p in row_paths if p not in visited]
-    )
-    return {
-        "checked": checked,
-        "changed": changed,
-        "flagged_missing": flagged,
-        "healed": healed,
-        "rows_pruned": pruned,
-    }
+        self.changed += done
+
+    def _flag(self, conn: sqlite3.Connection, chunk: list) -> None:
+        now = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for doc_id, cp in chunk:
+            if os.path.exists(self.root / cp):
+                continue
+            # current_path guard: the doc may have moved since the plan.
+            self.flagged_missing += conn.execute(
+                "UPDATE scry__doc SET missing_since = ? "
+                "WHERE id = ? AND current_path = ? AND missing_since IS NULL",
+                (now, doc_id, cp),
+            ).rowcount
+        conn.commit()
+
+    def _heal(self, conn: sqlite3.Connection, chunk: list) -> None:
+        from scry.service.surface import _file_doc_ids
+
+        for doc_id, cp in chunk:
+            if not os.path.isfile(self.root / cp):
+                continue
+            ids = _file_doc_ids(self.root / cp, self.root)
+            if ids is None or doc_id in ids:
+                self.healed += conn.execute(
+                    "UPDATE scry__doc SET missing_since = NULL "
+                    "WHERE id = ? AND current_path = ? AND missing_since IS NOT NULL",
+                    (doc_id, cp),
+                ).rowcount
+        conn.commit()
+
+    def _prune(self, conn: sqlite3.Connection, chunk: list) -> None:
+        from scry.service.surface import prune_gone_file_rows
+
+        self.rows_pruned += prune_gone_file_rows(conn, self.root, chunk)
+
+
+def sweep(
+    conn: sqlite3.Connection,
+    project_root: Path,
+    roots: Iterable[str],
+) -> dict[str, int]:
+    """Index changed files under *roots* (paths relative to *project_root*).
+
+    Returns counts: ``checked``, ``changed``, ``flagged_missing``, ``healed``,
+    ``rows_pruned``.
+    """
+    apply = SweepApply(project_root, plan_sweep(conn, project_root, roots))
+    for step in apply.steps():
+        step(conn)
+    return apply.counts()

@@ -4,6 +4,29 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.16] - 2026-12-27
+
+### Changed
+
+- The periodic sweep no longer holds up new files. It ran whole on the one
+  writer thread, so a file saved during a sweep waited for it to end (10 s
+  typical, over 100 s at worst on a large project). The walk and comparison
+  now run on their own thread with a read-only connection, and only the
+  writes go to the writer, in small steps behind any file event.
+- Dependency folders (`node_modules`, `dist`, `.venv`, `__pycache__`, dot
+  folders) no longer get an inotify watch. Their events were already
+  dropped. For projects that set `scan_exclude_subdir_names`, the folders it
+  lists are not watched either, and a file event inside one is ignored, as
+  the sweep and `surface` already do.
+- Projects that set `scan_project_dirs`: each linked project is now watched
+  through its link path, so its files are indexed as they are saved instead
+  of by the next sweep. Its own `.gitignore` and `.scryignore` apply to
+  watches and events. This takes effect only where the folder is not listed
+  in `exclude_dirs`. Before, such a watch was on the link's target and every
+  event from it was dropped. Each linked folder costs one inotify watch
+  (`fs.inotify.max_user_watches`). Projects that do not set
+  `scan_project_dirs` behave as before.
+
 ## [0.52.15] - 2026-12-27
 
 ### Fixed
