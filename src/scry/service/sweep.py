@@ -110,7 +110,11 @@ def sweep(
     cache = _load_cache(conn)
     row_paths = _row_paths(conn)
 
-    from scry.service.surface import prune_gone_file_rows, reindex_file
+    from scry.service.surface import (
+        _file_doc_ids,
+        prune_gone_file_rows,
+        reindex_file,
+    )
 
     root_s = str(root)
     visited: set[str] = set()
@@ -240,8 +244,10 @@ def sweep(
                 pending += 1
     # Heal docs flagged missing whose file is on disk (e.g. flagged by a full
     # surface() while their tree was scan-excluded; the mtime cache then skips
-    # them, so reindex_file never clears the flag).
+    # them, so reindex_file never clears the flag).  Only while the file still
+    # holds the id: a row retired because its id was replaced stays flagged.
     healed = 0
+    ids_in_file: dict[str, "set[str] | None"] = {}
     for prefix in swept_prefixes:
         try:
             rows = conn.execute(
@@ -252,7 +258,13 @@ def sweep(
         except sqlite3.OperationalError:
             continue
         for r in rows:
-            if r[1] in visited:
+            cp = r[1]
+            if cp not in visited:
+                continue
+            if cp not in ids_in_file:
+                ids_in_file[cp] = _file_doc_ids(root / cp, root)
+            ids = ids_in_file[cp]
+            if ids is None or r[0] in ids:
                 conn.execute("UPDATE scry__doc SET missing_since = NULL WHERE id = ?", (r[0],))
                 healed += 1
                 pending += 1
