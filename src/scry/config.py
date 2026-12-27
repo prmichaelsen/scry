@@ -146,6 +146,10 @@ class BodyConfig:
     """Config for body FTS indexing (body_mode + [scope.body])."""
     mode: BodyMode = "on"
     scope: ScopeGlobs = field(default_factory=ScopeGlobs)
+    # [scope.body_large]: files matching these globs may be up to
+    # large_max_kb.  Empty include (the default) matches nothing.
+    large: ScopeGlobs = field(default_factory=lambda: ScopeGlobs(include=[]))
+    large_max_kb: int = 0
 
 
 @dataclass
@@ -180,13 +184,20 @@ def _load_config_toml(project_root: Path | None) -> dict:
 
 
 def get_body_config(project_root: Path | None = None) -> BodyConfig:
-    """Read body_mode and [scope.body] from config.toml. Defaults to on."""
+    """Read body_mode, [scope.body] and [scope.body_large]. Defaults to on."""
     data = _load_config_toml(project_root)
     mode = data.get("body_mode", "on")
     if mode not in _VALID_BODY_MODES:
         mode = "on"
     scope = _parse_scope_globs(data.get("scope", {}).get("body", {}))
-    return BodyConfig(mode=mode, scope=scope)  # type: ignore[arg-type]
+    cfg = BodyConfig(mode=mode, scope=scope)  # type: ignore[arg-type]
+    raw = data.get("scope", {}).get("body_large", {})
+    if isinstance(raw, dict) and isinstance(raw.get("include"), list):
+        cfg.large = _parse_scope_globs(raw)
+        max_kb = raw.get("max_kb")
+        if isinstance(max_kb, int):
+            cfg.large_max_kb = max_kb
+    return cfg
 
 
 def get_marker_scopes(project_root: Path | None = None) -> MarkerScopes:

@@ -143,8 +143,13 @@ def _should_index_body(
     for seg in _FILE_EXCLUDED_PATH_SEGMENTS:
         if norm.startswith(seg + "/") or f"/{seg}/" in norm:
             return False
-    # Size cap
-    if len(body.encode("utf-8", errors="replace")) > _FILE_MAX_BYTES:
+    # Size cap ([scope.body_large] raises it for the files it names)
+    size = len(body.encode("utf-8", errors="replace"))
+    if size > _FILE_MAX_BYTES and not (
+        body_config is not None
+        and size <= body_config.large_max_kb * 1024
+        and _matches_scope_globs(rel_path, body_config.large)
+    ):
         return False
     # Long-line heuristic
     if any(len(line) > _FILE_MAX_LINE_CHARS for line in body.splitlines()):
