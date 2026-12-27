@@ -289,27 +289,27 @@ def test_a_link_back_into_the_project_keeps_the_real_path(tmp_path):
 
 
 @linux_only
-@pytest.mark.parametrize("respect", [True, False])
-def test_respect_ignore_files_is_opt_in(tmp_path, respect):
-    config = '[watch]\nscan_project_dirs = ["agent/projects"]\n'
-    if respect:
-        config += "respect_ignore_files = true\n"
-    project = _project(tmp_path, config)
-    (project / ".gitignore").write_text("agent/projects/\nout-dir/\n*.tmp.md\n")
-    (project / "out-dir").mkdir()
-    (project / "agent" / "projects" / "plain").mkdir(parents=True)
+def test_respect_ignore_files_in_is_opt_in_per_folder(tmp_path):
+    project = _project(tmp_path, '[watch]\nrespect_ignore_files_in = ["tracks"]\n')
+    (project / ".gitignore").write_text("output/\n*.tmp.md\n")
+    for d in ("tracks/t/output", "drafts/output"):
+        (project / d).mkdir(parents=True)
     db_path = _db(tmp_path)
     w = ScryWatcher(project_root=project, db_path=db_path, periodic_rescan_s=0)
     try:
         w.start(run_cold_scan=False)
-        _w(project / "out-dir" / "o.md", _doc("outdir"))
-        _w(project / "docs" / "a.tmp.md", _doc("tmpfile"))
-        _w(project / "agent" / "projects" / "plain" / "p.md", _doc("plain"))
-        assert _wait(db_path, "plain") == "agent/projects/plain/p.md"
+        _w(project / "tracks" / "t" / "output" / "o.md", _doc("outdir"))
+        _w(project / "tracks" / "t" / "a.tmp.md", _doc("tmpfile"))
+        _w(project / "drafts" / "output" / "d.md", _doc("elsewhere"))
+        _w(project / "tracks" / "t" / "kept.md", _doc("kept"))
+        assert _wait(db_path, "kept")
+        assert _wait(db_path, "elsewhere") == "drafts/output/d.md"
         time.sleep(0.4)
         w.flush()
-        indexed = [n for n in ("outdir", "tmpfile") if _path_of(db_path, n)]
-        assert indexed == ([] if respect else ["outdir", "tmpfile"])
-        assert ("out-dir" in _watched(w, project)) is (not respect)
+        assert _path_of(db_path, "outdir") is None
+        assert _path_of(db_path, "tmpfile") is None
+        watched = _watched(w, project)
+        assert "tracks/t/output" not in watched
+        assert "drafts/output" in watched
     finally:
         w.stop()

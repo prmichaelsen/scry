@@ -159,7 +159,7 @@ from scry.config import (
     scry_data_dir_real,
     get_watch_exclude_filenames,
     get_watch_exclude_subdir_names,
-    get_watch_respect_ignore_files,
+    get_watch_respect_ignore_dirs,
     get_watch_track_tree_dirs,
 )
 from scry.service.body_guard import is_ignored
@@ -565,7 +565,7 @@ class ScryWatcher:
         # and follows its own ignore files, as the scan does.
         self._scan_names: frozenset = get_scan_exclude_subdir_names(self.project_root)
         self._project_dirs: frozenset = get_scan_project_dirs(self.project_root)
-        self._respect_ignore: bool = get_watch_respect_ignore_files(self.project_root)
+        self._ignore_dirs: frozenset = get_watch_respect_ignore_dirs(self.project_root)
         # Track-tree dirs (v0.49.0): paths that use per-track selective watches.
         # For each listed dir, _setup_track_tree_watches() registers targeted
         # watches on track roots, reports/, and inbox/ — never .instances/ or
@@ -655,16 +655,12 @@ class ScryWatcher:
     def _ignored_event(self, rel: str, is_dir: bool = False) -> bool:
         """True if the ignore files rule *rel* out of live indexing.
 
-        Always inside a linked project; elsewhere only with
-        respect_ignore_files.  A scan_project_dirs folder and its children are
-        never ruled out by the parent's ignore files (the parent usually
-        ignores the whole folder).
+        Inside a linked project, and under a respect_ignore_files_in folder.
         """
-        if self._linked_child(rel) is None:
-            if not self._respect_ignore:
-                return False
-            if rel in self._project_dirs or self._is_project_link(rel):
-                return False
+        if self._linked_child(rel) is None and not any(
+            rel.startswith(d + "/") for d in self._ignore_dirs
+        ):
+            return False
         return is_ignored(
             rel + "/" if is_dir else rel, self.project_root, self._project_dirs
         )

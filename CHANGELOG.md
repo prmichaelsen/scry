@@ -8,9 +8,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `[watch] respect_ignore_files = true`: the watcher applies `.gitignore` and
-  `.scryignore` as `surface` and the sweep do. An ignored folder gets no
-  watch and an event for an ignored file is not indexed. Off by default.
+- `[watch] respect_ignore_files_in = ["dir"]`: under these folders the
+  watcher applies `.gitignore` and `.scryignore` as `surface` and the sweep
+  do. An ignored folder gets no watch and an event for an ignored file is not
+  indexed. Empty by default.
 
 ### Changed
 

@@ -480,16 +480,19 @@ def get_watch_exclude_subdir_names(project_root: Path | None = None) -> frozense
     return frozenset(str(n) for n in names if isinstance(n, str))
 
 
-def get_watch_respect_ignore_files(project_root: Path | None = None) -> bool:
-    """Read [watch] respect_ignore_files from config.toml (default False).
+def get_watch_respect_ignore_dirs(project_root: Path | None = None) -> frozenset[str]:
+    """Read [watch] respect_ignore_files_in from config.toml (default empty).
 
-    When true the watcher applies .gitignore/.scryignore as ``surface()``
-    and the sweep do: an ignored folder gets no watch and an event for an
-    ignored file is dropped.  Linked projects under scan_project_dirs do this
-    whatever the setting.
+    Folders (relative to the project root) under which the watcher applies
+    .gitignore/.scryignore as ``surface()`` and the sweep do: an ignored
+    folder gets no watch and an event for an ignored file is dropped.  Linked
+    projects under scan_project_dirs do this whatever the setting.
     """
     data = _load_config_toml(project_root)
-    return data.get("watch", {}).get("respect_ignore_files", False) is True
+    dirs = data.get("watch", {}).get("respect_ignore_files_in", [])
+    if not isinstance(dirs, list):
+        return frozenset()
+    return frozenset(d.strip("/") for d in dirs if isinstance(d, str) and d.strip("/"))
 
 
 def get_watch_track_tree_dirs(project_root: Path | None = None) -> frozenset[str]:
