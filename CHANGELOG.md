@@ -4,6 +4,15 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.18] - 2026-12-27
+
+### Added
+
+- `[scope.body_large]` in `.scry/config.toml` (`include`, `exclude`,
+  `max_kb`): files it names may have their body indexed up to `max_kb`
+  instead of the fixed 128 KB, so large source files are found by
+  `scry_grep`. Without the table nothing changes.
+
 ## [0.52.17] - 2026-12-27
 
 ### Fixed
