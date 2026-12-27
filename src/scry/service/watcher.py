@@ -88,6 +88,7 @@ Serial-writer architecture (v0.30.0):
 """
 from __future__ import annotations
 
+import collections
 import itertools
 import os
 import queue
@@ -205,6 +206,8 @@ _RESCAN_COOLDOWN_S: float = 30.0
 
 # An event slower than this is logged, so a late file can be explained.
 _SLOW_EVENT_S = 2.0
+# So is a run of queued work this long, with the number of events of each kind.
+_SLOW_RUN_S = 8.0
 
 
 class LockFile:
@@ -1375,6 +1378,9 @@ class ScryWatcher:
         per-event get_db() approach).
         """
         conn = get_db(self.db_path)
+        # The current run of work without an empty queue, for the slow log.
+        busy_since: Optional[float] = None
+        busy: collections.Counter[str] = collections.Counter()
         try:
             while True:
                 try:
@@ -1389,6 +1395,9 @@ class ScryWatcher:
                     break
                 kind, path_str = item
                 started = time.monotonic()
+                if busy_since is None:
+                    busy_since = started
+                busy[kind] += 1
                 try:
                     if kind == "modify":
                         # Priority queue ensures the rescan (priority 0) runs
@@ -1503,6 +1512,16 @@ class ScryWatcher:
                             f"{took:.1f}s, {self._write_queue.qsize()} queued",
                             file=sys.stderr,
                         )
+                    if self._write_queue.empty():
+                        run = time.monotonic() - busy_since
+                        if run >= _SLOW_RUN_S and busy.total() > 1:
+                            print(
+                                f"[scry watcher] writer busy {run:.1f}s without "
+                                f"a pause: {dict(busy)}",
+                                file=sys.stderr,
+                            )
+                        busy_since = None
+                        busy.clear()
                     self._write_queue.task_done()
         finally:
             conn.close()

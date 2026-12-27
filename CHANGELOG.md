@@ -15,7 +15,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - The watcher logs any event that takes 2 seconds or more, with the number of
-  events queued behind it.
+  events queued behind it, and any run of 8 seconds or more in which the
+  write queue never emptied, with the number of events of each kind.
 
 ## [0.52.16] - 2026-12-27
 
