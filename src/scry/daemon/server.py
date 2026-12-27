@@ -585,6 +585,9 @@ class DaemonServer:
             )
         # Write PID for diagnostics (not used for stale-pid detection
         # — the flock is the authoritative lock).
+        # Truncate first: a shorter pid written over a longer one left the old
+        # digits behind, and `daemon stop` then signalled the wrong number.
+        os.ftruncate(fd, 0)
         os.write(fd, str(os.getpid()).encode())
         os.fsync(fd)
         self._lock_fd = fd

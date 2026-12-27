@@ -11,6 +11,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A file event whose index write failed with "database is locked" or "busy"
   was dropped until the next sweep. The watcher now queues it again after 1,
   5 and 15 seconds, then logs the path and leaves it to the sweep.
+- A restarted daemon wrote its pid over the old one without truncating
+  `daemon.lock`, so a shorter pid kept trailing digits and `scry daemon stop`
+  signalled the wrong process id.
 
 ### Added
 
