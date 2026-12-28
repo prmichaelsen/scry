@@ -188,6 +188,18 @@ strings, booleans, and `null` are preserved.
 | `scry_script(action, script?, params?)` | Discover and run validation scripts from `src/scry/scripts/` and `.scry/scripts/`. |
 | `scry_db_health()` | Probe the project DB and report `status` ∈ {`ok`, `corrupt`, `locked`}, `integrity_check` result, and `scry__doc` row count. For substrate auto-restore loops that need to distinguish corruption from transient WAL write-lock contention. |
 
+## Removing doc rows that have no file
+
+```bash
+scry prune-docs --ids-file ids.txt --dry-run   # print the count
+scry prune-docs --ids-file ids.txt             # delete
+```
+
+Only listed ids (one per line) whose `current_path` is NULL are deleted, with
+their tags, questions, anchors, binds, edges and full-text entries. It runs
+beside a live daemon. `surface --force` does not remove such rows: it deletes
+rows whose file has gone.
+
 ## Database schema
 
 Marker-backed core tables:

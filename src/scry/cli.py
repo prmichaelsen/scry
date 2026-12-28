@@ -3,6 +3,7 @@
   scry            run the MCP server (default; what Claude calls)
   scry init       scaffold a `.scry/` dir in CWD
   scry surface    one-shot batch reindex (no server, no watcher)
+  scry prune-docs delete listed doc rows that have no file
   scry version    print the package version
   scry --help
 """
@@ -400,6 +401,35 @@ def _cmd_purge_bodies(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prune_docs(args: argparse.Namespace) -> int:
+    """Delete the listed doc rows that have no file; print counts as JSON."""
+    import sqlite3
+
+    from scry.config import get_db_path, get_project_root
+    from scry.service.prune import prune_docs, read_ids_file
+
+    db = get_db_path(get_project_root(Path(args.path).resolve()))
+    if not db.is_file():
+        print(f"scry prune-docs: no index at {db}", file=sys.stderr)
+        return 1
+    try:
+        ids = read_ids_file(Path(args.ids_file))
+    except (OSError, UnicodeError) as exc:
+        print(f"scry prune-docs: cannot read ids file: {exc}", file=sys.stderr)
+        return 1
+    try:
+        result = prune_docs(db, ids, dry_run=args.dry_run)
+    except sqlite3.Error as exc:
+        print(
+            f"scry prune-docs: {exc}. Batches already committed stay deleted; "
+            "run it again to finish.",
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def _cmd_version() -> int:
     print(__version__)
     return 0
@@ -481,6 +511,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Only blank the rows; deleted text stays in the database file.",
     )
 
+    p_prune = sub.add_parser(
+        "prune-docs",
+        help="Delete the listed doc rows that have no file.",
+    )
+    p_prune.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
+    p_prune.add_argument(
+        "--ids-file", required=True,
+        help="File with one doc id per line. Only listed rows with no file are deleted.",
+    )
+    p_prune.add_argument(
+        "--dry-run", action="store_true",
+        help="Print how many rows would be deleted and change nothing.",
+    )
+
     sub.add_parser("serve", help="Run the MCP server (default if no subcommand given).")
 
     # Daemon management
@@ -557,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_repair(args)
     if args.command == "purge-bodies":
         return _cmd_purge_bodies(args)
+    if args.command == "prune-docs":
+        return _cmd_prune_docs(args)
     if args.command == "version":
         return _cmd_version()
     if args.command == "links":

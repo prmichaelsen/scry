@@ -4,6 +4,17 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.21] - 2026-12-28
+
+### Added
+
+- `scry prune-docs --ids-file <path> [--dry-run] [project]`: deletes the listed
+  `scry__doc` rows that have no file (`current_path` is NULL), with their tag,
+  question, anchor, bind, edge and full-text rows. A listed row with a file is
+  kept, as is any row not listed. It commits 200 ids at a time, so it runs
+  beside a live daemon and MCP servers. `--dry-run` prints the count and opens
+  the index read-only.
+
 ## [0.52.20] - 2026-12-28
 
 ### Changed
