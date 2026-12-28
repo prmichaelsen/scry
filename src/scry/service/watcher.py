@@ -203,6 +203,12 @@ _OVERFLOW_BACKOFF_S: float = 10.0
 # has elapsed.  Prevents perpetual back-to-back rescans from starving modify
 # events when overflows recur during a rescan window.
 _RESCAN_COOLDOWN_S: float = 30.0
+# Share of one core the periodic sweep's walk may use.  The health check fails
+# a daemon over 25 % in a sample of a few seconds.
+_SWEEP_CPU_DUTY: float = 0.20
+# Idle time required between two sweeps.  Shorter than the rescan cooldown: a
+# paced sweep runs for tens of seconds and must not make the next one skip.
+_SWEEP_GAP_S: float = 15.0
 
 # An event slower than this is logged, so a late file can be explained.
 _SLOW_EVENT_S = 2.0
@@ -635,6 +641,7 @@ class ScryWatcher:
         self._sweep_future: Optional[Future] = None
         self._sweep_running = False
         self._last_sweep_time: float = time.monotonic() - _RESCAN_COOLDOWN_S
+        self._sweep_stop = threading.Event()  # ends a paced walk's rest
         # Path to the index-activity heartbeat file (set in start()).
         self._index_hb_path: Optional[Path] = None
         # Overflow recovery (v0.35.0).
@@ -1099,6 +1106,7 @@ class ScryWatcher:
         if self._stopped:
             return
         self._stopped = True
+        self._sweep_stop.set()
         # Cancel periodic rescan timer first (may re-arm if not stopped).
         if self._periodic_rescan_timer is not None:
             self._periodic_rescan_timer.cancel()
@@ -1315,8 +1323,11 @@ class ScryWatcher:
         with self._rescan_lock:
             if self._sweep_running or self._rescan_pending or self._stopped:
                 return
-            last = max(self._last_rescan_time, self._last_sweep_time)
-            if time.monotonic() - last < _RESCAN_COOLDOWN_S:
+            now = time.monotonic()
+            if (
+                now - self._last_rescan_time < _RESCAN_COOLDOWN_S
+                or now - self._last_sweep_time < _SWEEP_GAP_S
+            ):
                 return
             self._sweep_running = True
             if self._sweep_pool is None:
@@ -1325,7 +1336,7 @@ class ScryWatcher:
 
     def _plan_sweep(self) -> None:
         """Sweep thread: walk and compare, then queue the writes."""
-        from scry.service.sweep import SweepApply, plan_sweep
+        from scry.service.sweep import Pacer, SweepApply, plan_sweep
 
         started = time.monotonic()
         try:
@@ -1336,6 +1347,7 @@ class ScryWatcher:
                     self.project_root,
                     self._sweep_roots(),
                     should_stop=lambda: self._stopped,
+                    pacer=Pacer(_SWEEP_CPU_DUTY, wait=self._sweep_stop.wait),
                 )
             finally:
                 conn.close()
