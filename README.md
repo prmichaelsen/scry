@@ -178,7 +178,7 @@ strings, booleans, and `null` are preserved.
 
 | Tool | Purpose |
 |---|---|
-| `scry_sql(query)` | Read-only SQL gateway. Rejects mutator keywords. Returns `{results, row_count}` JSON. |
+| `scry_sql(query)` | Read-only SQL gateway. Rejects mutator keywords. Returns `{results, row_count}` JSON. Stops at 10,000 rows or 20 million characters (adds `truncated: true`), and returns an error after 30 s. |
 | `scry_grep(query, kind?, status?, path_glob?, limit?)` | Full-text search over indexed file bodies (`scry__file_fts`). Complements `scry_sql` when you want to search prose, not just marker fields. |
 | `scry_mint(kind, prefix)` | Generate a collision-free ID and the marker schema. |
 | `scry_mint_with_check(kind, prefix)` | Preferred minter — same as `scry_mint` plus tier-1/tier-2 collision warnings. |

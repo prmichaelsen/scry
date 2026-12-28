@@ -1,6 +1,7 @@
 """scry_sql tests (FR15, FR16)."""
 from __future__ import annotations
 
+from scry.service import query as query_module
 from scry.service.query import _strip_string_literals, run_query, validate_query
 
 
@@ -146,3 +147,47 @@ class TestValidateQueryStringLiterals:
         # Keyword inside a string with an escaped quote must still pass.
         q = "SELECT id FROM scry__doc WHERE summary LIKE '%it''s a create%'"
         assert validate_query(q) is None
+
+
+# ---------------------------------------------------------------------------
+# Result and run-time limits
+# ---------------------------------------------------------------------------
+
+_COUNT = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n{where}) "
+_ENDLESS = _COUNT.format(where="")
+
+
+def test_row_limit_reports_cut_off(conn, monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_ROWS", 5)
+    out = run_query(conn, _ENDLESS + "SELECT i FROM n")
+    assert [r["i"] for r in out["results"]] == [1, 2, 3, 4, 5]
+    assert out["row_count"] == 5
+    assert out["truncated"] is True
+    assert "5 rows" in out["truncated_reason"]
+
+
+def test_result_of_exactly_the_row_limit_is_not_truncated(conn, monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_ROWS", 5)
+    out = run_query(conn, _COUNT.format(where=" WHERE i < 5") + "SELECT i FROM n")
+    assert out["row_count"] == 5
+    assert "truncated" not in out
+
+
+def test_size_limit_reports_cut_off(conn, monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_RESULT_CHARS", 250)
+    out = run_query(conn, _ENDLESS + "SELECT printf('%100d', i) AS body FROM n")
+    assert out["row_count"] == 2
+    assert out["truncated"] is True
+    assert "250 characters" in out["truncated_reason"]
+
+
+def test_time_limit_stops_query_and_connection_stays_usable(conn, monkeypatch):
+    monkeypatch.setattr(query_module, "MAX_SECONDS", 0.05)
+    # The aggregate never yields a row, so only the time limit can stop it.
+    out = run_query(conn, _ENDLESS + "SELECT count(*) AS c FROM n")
+    assert "time limit" in out["error"]
+    # The handler must be gone: a long query run directly now completes.
+    rows = conn.execute(
+        _COUNT.format(where=" WHERE i < 500000") + "SELECT count(*) FROM n"
+    ).fetchall()
+    assert rows[0][0] == 500000
