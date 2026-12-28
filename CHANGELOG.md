@@ -4,6 +4,13 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.20] - 2026-12-28
+
+### Changed
+
+- The sweep walk is paced to 15% of a core (was 20%), and the idle gap
+  between sweeps is 10 s. At 20% a few 5 s samples still read 26% or more.
+
 ## [0.52.19] - 2026-12-28
 
 ### Fixed
