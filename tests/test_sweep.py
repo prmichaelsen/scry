@@ -5,6 +5,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from scry.service.surface import surface
 from scry.service.sweep import sweep
 
@@ -145,3 +147,26 @@ def test_reindex_skips_oversize_file(conn, project_tree, monkeypatch):
     assert surface_mod.reindex_file(conn, big, project_tree).docs == []
     assert len(surface_mod.reindex_file(conn, small, project_tree).docs) == 1
     assert _ids(conn) == {"task.c2~12345672"}
+
+
+def test_pacer_rests_in_proportion_to_cpu_used():
+    from scry.service.sweep import _PACE_EVERY, Pacer
+
+    cpu = [0.0]
+    rests: list[float] = []
+    pacer = Pacer(0.2, wait=rests.append, clock=lambda: cpu[0])
+    for _ in range(_PACE_EVERY * 3):
+        cpu[0] += 0.1 / _PACE_EVERY  # 0.1 s of CPU per batch of items
+        pacer.tick()
+    # 20 % of a core: 0.4 s of rest for each 0.1 s of work.
+    assert rests == pytest.approx([0.4, 0.4, 0.4])
+
+
+def test_pacer_does_not_rest_after_little_cpu():
+    from scry.service.sweep import _PACE_EVERY, Pacer
+
+    rests: list[float] = []
+    pacer = Pacer(0.2, wait=rests.append, clock=lambda: 0.0)
+    for _ in range(_PACE_EVERY * 4):
+        pacer.tick()
+    assert rests == []

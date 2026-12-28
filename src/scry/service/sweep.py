@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,42 @@ from scry.config import (
 # Sizes of one writer step.  A file event waits behind at most one step.
 _FILE_STEP = 5
 _ROW_STEP = 50
+
+# A paced walk rests after this much CPU time, and looks at the clock once
+# per this many items.
+_PACE_CHUNK_S = 0.05
+_PACE_EVERY = 256
+
+
+class Pacer:
+    """Hold the calling thread to about *duty* of one core.
+
+    A walk of ~90k files costs ~5 s of CPU.  Run without a pause it takes a
+    whole core for that long, and a short CPU sample of the daemon that
+    overlaps it reads ~100 % although the average is under 10 %.
+    """
+
+    def __init__(
+        self,
+        duty: float,
+        wait: "Callable[[float], object]" = time.sleep,
+        clock: "Callable[[], float]" = time.thread_time,
+    ) -> None:
+        self._rest_per_cpu_s = 1.0 / duty - 1.0
+        self._wait = wait
+        self._clock = clock
+        self._mark = clock()
+        self._items = 0
+
+    def tick(self) -> None:
+        """Count one item of work and rest if enough CPU has been used."""
+        self._items += 1
+        if self._items % _PACE_EVERY:
+            return
+        used = self._clock() - self._mark
+        if used >= _PACE_CHUNK_S:
+            self._wait(used * self._rest_per_cpu_s)
+            self._mark = self._clock()
 
 
 def _load_cache(conn: sqlite3.Connection) -> dict[str, float]:
@@ -114,10 +151,12 @@ def plan_sweep(
     project_root: Path,
     roots: Iterable[str],
     should_stop: "Callable[[], bool] | None" = None,
+    pacer: "Pacer | None" = None,
 ) -> SweepPlan:
     """Find what changed under *roots* (paths relative to *project_root*).
 
-    Only reads: *conn* may be read-only.
+    Only reads: *conn* may be read-only.  With a *pacer* the walk rests as it
+    goes, and takes longer.
     """
     root = Path(project_root)
     scan_excl = get_scan_exclude_dirs(root)
@@ -131,6 +170,7 @@ def plan_sweep(
     from scry.service.surface import _file_doc_ids, _file_is_gone
 
     plan = SweepPlan()
+    tick = pacer.tick if pacer is not None else lambda: None
     root_s = str(root)
     visited: set[str] = set()
     spec_cache: dict[Path, tuple[Any, Any]] = {}
@@ -175,6 +215,7 @@ def plan_sweep(
                 continue
             with it:
                 for entry in it:
+                    tick()
                     name = entry.name
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
@@ -223,6 +264,7 @@ def plan_sweep(
         rows = []
     ids_in_file: dict[str, "set[str] | None"] = {}
     for r in rows:
+        tick()
         doc_id, cp, missing_since = r[0], r[1], r[2]
         if not cp or not cp.startswith(prefixes):
             continue
@@ -237,10 +279,10 @@ def plan_sweep(
                 plan.heal.append((doc_id, cp))
     # Rows of files that are gone, anywhere in the index (not only under the
     # swept roots).  Files the walk just saw are known to exist.
-    plan.gone_rows = [
-        p for p in row_paths
-        if p not in visited and _file_is_gone(os.path.join(root_s, p))
-    ]
+    for p in row_paths:
+        tick()
+        if p not in visited and _file_is_gone(os.path.join(root_s, p)):
+            plan.gone_rows.append(p)
     return plan
 
 
