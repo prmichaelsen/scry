@@ -1,3 +1,21 @@
+# @scry.entry
+# id: code.scry-test-always-load~c3af7785
+# kind: code
+# status: active
+# weight: 0.4
+# tags: ["topic:mcp", "mcp", "topic:tool-registration", "tool-registration", "topic:tests", "tests"]
+# summary: >
+#   Test that tools/list marks scry_sql, and no other scry tool, with _meta
+#   anthropic/alwaysLoad in every marker and body mode that registers it.
+#   Also: alwaysLoad, deferred tool, ToolSearch, register_tools, unit S2.
+# rationale: >
+#   Keeps a later registration change from deferring scry_sql again, which
+#   costs a session one ToolSearch turn before its first query.
+# applies: changing register_tools, adding a tool to scry, raising or lowering the mcp floor
+# seeded_questions:
+#   - "Which scry tool is always loaded?"
+#   - "scry_sql alwaysLoad test"
+# @scry.entry.end
 """scry_sql is listed with anthropic/alwaysLoad, and no other tool is (unit S2)."""
 from __future__ import annotations
 
