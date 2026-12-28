@@ -4,6 +4,17 @@ All notable changes to scry are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.52.22] - 2026-12-28
+
+### Changed
+
+- `tools/list` marks `scry_sql` with `_meta`
+  `{"anthropic/alwaysLoad": true}`, so Claude Code puts its definition in a
+  session's first request instead of deferring it behind `ToolSearch`. No
+  other tool is marked. Name, input schema and description are unchanged.
+- The `mcp` dependency floor is now 1.19 (was 1.0), the first release whose
+  `FastMCP.tool` takes `meta`.
+
 ## [0.52.21] - 2026-12-28
 
 ### Added

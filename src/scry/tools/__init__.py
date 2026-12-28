@@ -38,7 +38,10 @@ def register_tools(
         mcp.tool()(scry_db_health)
         mcp.tool()(scry_repair_fts)
         return
-    mcp.tool()(scry_sql)
+    # Claude Code defers MCP tools: a session gets the name only and loads the
+    # definition with a ToolSearch call. This _meta flag keeps scry_sql's in
+    # the first request. Only scry_sql carries it.
+    mcp.tool(meta={"anthropic/alwaysLoad": True})(scry_sql)
     mcp.tool()(scry_mint)
     mcp.tool()(scry_mint_with_check)
     mcp.tool()(scry_surface)
