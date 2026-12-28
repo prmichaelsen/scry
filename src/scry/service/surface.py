@@ -4,11 +4,13 @@ Also exposes shared upsert helpers used by the watcher daemon.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,6 +28,12 @@ class RebuildAbortedError(RuntimeError):
     """
     pass
 
+from scry.service.body_guard import (
+    blank_body,
+    is_ignored,
+    is_secret_path,
+    purge_forbidden_bodies,
+)
 from scry.config import (
     BINARY_SNIFF_BYTES,
     EXCLUDED_DIRS,
@@ -266,6 +274,7 @@ def _walk_project(
     root: Path,
     exclude_dirs: "frozenset[str] | None" = None,
     exclude_names: "frozenset[str] | None" = None,
+    unlisted: "list[str] | None" = None,
 ) -> Iterable[Path]:
     """Walk project tree following symlinks, with .gitignore and .scryignore filtering.
 
@@ -283,12 +292,20 @@ def _walk_project(
             ``EXCLUDED_DIRS`` and gitignore filtering).
         exclude_names: Optional bare directory names pruned at any depth, in
             addition to ``EXCLUDED_DIRS`` (``[watch] scan_exclude_subdir_names``).
+        unlisted: Optional list that receives the absolute path of every
+            directory whose listing failed.
     """
     visited: set[Path] = set()
     gitignore_specs: dict[Path, Any] = {}
     scryignore_specs: dict[Path, Any] = {}
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+    def _on_error(exc: OSError) -> None:
+        if unlisted is not None and exc.filename:
+            unlisted.append(str(exc.filename))
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=True, onerror=_on_error
+    ):
         dp = Path(dirpath)
         real = dp.resolve()
         if real in visited:
@@ -435,6 +452,33 @@ def _sync_relationships(conn: sqlite3.Connection, marker: DocMarker) -> list[str
 
 
 # ---------------------------------------------------------------------------
+# Claims: which file owns an id that two files hold
+# ---------------------------------------------------------------------------
+
+# A file's header marker is its first entry block, opening within this many
+# lines (room for a shebang, a licence note or frontmatter above it).
+HEADER_MAX_LINE = 40
+
+
+def _header_id(docs: "list[DocMarker]") -> str | None:
+    """The id of the file's header marker, or None if it has none.
+
+    Every other entry block in the file is embedded: a copy of another
+    file's marker (a saved prompt, a bundle, a test fixture) or a later
+    block in a file that holds several.
+    """
+    if docs and docs[0].span[0] <= HEADER_MAX_LINE:
+        return docs[0].id
+    return None
+
+
+def _holds_as_header(project_root: Path, rel_path: str, doc_id: str) -> bool:
+    """True if the indexable file at ``rel_path`` has ``doc_id`` as its header."""
+    docs = _file_docs(project_root / rel_path, project_root)
+    return docs is not None and _header_id(docs) == doc_id
+
+
+# ---------------------------------------------------------------------------
 # upsert_doc
 # ---------------------------------------------------------------------------
 
@@ -443,9 +487,15 @@ def upsert_doc(
     marker: DocMarker,
     rel_path: str,
     project_root: "Path | None" = None,
+    embedded: bool = False,
 ) -> "str | None":
     """Upsert a doc marker.  Returns the old path when the doc moved to a
     new path (Trigger 2 signal for the link fixer); returns None otherwise.
+
+    ``embedded`` says the marker is not the header of the file at
+    ``rel_path``.  Such a claim does not take the id from a live file that
+    has it as its header; the duplicate is recorded and nothing else
+    changes.  Claims of the same rank go to the file indexed last.
     """
     h = content_hash(marker.raw_body)
     row = conn.execute(
@@ -499,6 +549,12 @@ def upsert_doc(
                 if project_root is not None
                 else False
             )
+            keep_owner = (
+                old_still_exists
+                and embedded
+                and row["missing_since"] is None
+                and _holds_as_header(project_root, old_path, marker.id)
+            )
             if old_still_exists:
                 # Two files claim the same scry ID.  Record this so the
                 # link-checker can flag links as ambiguous.  Clear any stale
@@ -518,6 +574,8 @@ def upsert_doc(
                         f"id claimed by multiple files: {old_path} and {rel_path}",
                     ),
                 )
+                if keep_owner:
+                    return None
             else:
                 # Genuine move: signal Trigger 2 to the caller.
                 path_changed_from = old_path
@@ -675,6 +733,26 @@ def upsert_bind(
         )
 
 
+def _write_mtime_stub(conn: sqlite3.Connection, abs_path: Path, rel_path: str) -> None:
+    """Make *rel_path*'s row hold its mtime and nothing else."""
+    try:
+        mtime = str(abs_path.stat().st_mtime)
+    except OSError:
+        return
+    conn.execute(
+        """
+        INSERT INTO scry__file(path, doc_id, body, content_hash, last_modified)
+        VALUES (?, NULL, '', '', ?)
+        ON CONFLICT(path) DO UPDATE SET
+            doc_id = NULL, body = '', content_hash = '',
+            last_modified = excluded.last_modified
+        WHERE body != '' OR content_hash != '' OR doc_id IS NOT NULL
+           OR last_modified != excluded.last_modified
+        """,
+        (rel_path, mtime),
+    )
+
+
 # ---------------------------------------------------------------------------
 # upsert_file
 # ---------------------------------------------------------------------------
@@ -689,12 +767,26 @@ def upsert_file(
 ) -> bool:
     """Upsert a file body into scry__file if it passes exclusion checks.
 
-    Returns True if the row was written (new or updated), False if skipped.
-    When body_config is provided, body_mode and [scope.body] globs are also
-    applied before the hard-coded exclusion checks.
+    Returns True if the body was written (new or updated), False if skipped.
+
+    The rules hold here, where the row is written, so every caller (the
+    surface walk, the sweep, the watcher) produces the same row.  Without a
+    *body_config* the project's config.toml is read.  A file whose body is
+    not stored keeps an mtime-only row and loses any text stored earlier; an
+    ignored file gets no row, as the walk and the sweep never visit it.
     """
     rel_path = str(abs_path.relative_to(project_root))
-    if not _should_index_body(abs_path, rel_path, body, body_config):
+    if body_config is None:
+        body_config = get_body_config(project_root)
+    # Secret and ignored files never get a body, on any caller's path (the
+    # watcher does not run the walk's ignore filtering).
+    if is_ignored(rel_path, project_root, get_scan_project_dirs(project_root)):
+        blank_body(conn, rel_path)
+        return False
+    if is_secret_path(rel_path) or not _should_index_body(
+        abs_path, rel_path, body, body_config
+    ):
+        _write_mtime_stub(conn, abs_path, rel_path)
         return False
 
     h = _body_hash(body)
@@ -782,11 +874,11 @@ def reindex_file(
             writing.  Pass False when the caller batches commits itself
             (e.g. surface() with batch_size > 1).  The watcher always
             passes the default to preserve per-file commit latency.
-        _body_config: When provided, applies body_mode and [scope.body]
-            glob filtering to body FTS indexing for this file.
-        _marker_scopes: When provided, applies [scope.entry/anchor/bind]
-            filtering — skips upserts for marker types whose scope
-            excludes this file.
+        _body_config: body_mode and [scope.body] to apply to this file's
+            body (default: read from project config.toml).
+        _marker_scopes: [scope.entry/anchor/bind] to apply — upserts are
+            skipped for marker types whose scope excludes this file
+            (default: read from project config.toml).
     """
     rel_path = str(abs_path.relative_to(project_root))
     # Never open SQLite files or the live index DB / sidecars: a plain
@@ -808,22 +900,35 @@ def reindex_file(
         return ParseResult()
     parsed = parse_markers(content)
 
-    # Determine which marker types are in scope for this file.
-    index_entries = True
-    index_anchors = True
-    index_binds = True
-    if _marker_scopes is not None:
-        index_entries = _matches_scope_globs(rel_path, _marker_scopes.entry)
-        index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
-        index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
+    # Determine which marker types are in scope for this file.  Read from
+    # config when the caller passes none (the watcher does not).
+    if _marker_scopes is None:
+        _marker_scopes = get_marker_scopes(project_root)
+    index_entries = _matches_scope_globs(rel_path, _marker_scopes.entry)
+    index_anchors = _matches_scope_globs(rel_path, _marker_scopes.anchor)
+    index_binds = _matches_scope_globs(rel_path, _marker_scopes.bind)
 
     # Collect moved-doc IDs for Trigger 2 (link fixer path-change handling).
     moved_doc_ids: list[str] = []
+    # Ids in this file whose row points here after the upserts.  Anchors and
+    # binds of an id that another file owns are left as that file wrote them.
+    owned: set[str] = set()
     if index_entries:
+        header_id = _header_id(parsed.docs)
         for d in parsed.docs:
-            old_path = upsert_doc(conn, d, rel_path, project_root=project_root)
+            old_path = upsert_doc(
+                conn, d, rel_path, project_root=project_root,
+                embedded=d.id != header_id,
+            )
             if old_path is not None:
                 moved_doc_ids.append(d.id)
+        owned = {
+            d.id for d in parsed.docs
+            if conn.execute(
+                "SELECT 1 FROM scry__doc WHERE id = ? AND current_path = ?",
+                (d.id, rel_path),
+            ).fetchone()
+        }
         # The file may no longer hold an id it held before.
         _retire_unlisted_docs(conn, rel_path, {d.id for d in parsed.docs})
 
@@ -833,11 +938,15 @@ def reindex_file(
     )
 
     # Index file body (skipped for binary-ish / excluded files).
-    upsert_file(conn, abs_path, project_root, first_doc_id, content, _body_config)
+    upsert_file(
+        conn, abs_path, project_root,
+        first_doc_id if first_doc_id in owned else None,
+        content, _body_config,
+    )
 
     if index_anchors:
         # Clean stale anchors that were previously owned by this file's doc(s).
-        current_doc_ids = {d.id for d in parsed.docs} if index_entries else set()
+        current_doc_ids = owned
         seen_anchor_ids = {m.name for m in parsed.anchors}
         if current_doc_ids:
             placeholders = ",".join("?" * len(current_doc_ids))
@@ -851,13 +960,18 @@ def reindex_file(
             for stale_id in existing_anchors - seen_anchor_ids:
                 conn.execute("DELETE FROM scry__anchor WHERE id = ?", (stale_id,))
 
+        lost_first = first_doc_id is not None and first_doc_id not in owned
         for a in parsed.anchors:
+            if lost_first and conn.execute(
+                "SELECT 1 FROM scry__anchor WHERE id = ?", (a.name,)
+            ).fetchone():
+                continue
             upsert_anchor(conn, a, first_doc_id, rel_path)
 
     if index_binds:
         # Clean stale binds for the source doc.
         seen_bind_keys = {(_split_ref(m.ref)[0], _split_ref(m.ref)[1]) for m in parsed.binds}
-        if first_doc_id is not None:
+        if first_doc_id in owned:
             existing_binds = {
                 (r["target_id"], r["target_fragment"])
                 for r in conn.execute(
@@ -949,8 +1063,8 @@ def reindex_file(
 # File/subtree deletion handlers
 # ---------------------------------------------------------------------------
 
-def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
-    """Entry ids currently in the file, or None when it is not parseable text.
+def _file_docs(abs_path: Path, project_root: Path) -> "list[DocMarker] | None":
+    """The entry markers in the file, or None when it is not parseable text.
 
     Applies the same guards as reindex_file (SQLite files, the live index,
     oversize and binary files are never opened).
@@ -965,7 +1079,13 @@ def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
         content = abs_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return {d.id for d in parse_markers(content).docs}
+    return parse_markers(content).docs
+
+
+def _file_doc_ids(abs_path: Path, project_root: Path) -> "set[str] | None":
+    """Entry ids currently in the file, or None when it is not parseable text."""
+    docs = _file_docs(abs_path, project_root)
+    return None if docs is None else {d.id for d in docs}
 
 
 def _retire_unlisted_docs(
@@ -1023,6 +1143,46 @@ def handle_file_deletion(conn: sqlite3.Connection, rel_path: str) -> None:
     conn.commit()
 
 
+def _file_is_gone(abs_path: str) -> bool:
+    """True when *abs_path* is certainly not a file the index can read.
+
+    Decided by ``stat`` of the one path, never by a directory listing: a
+    permission or I/O error proves nothing, so the row is kept.  A dangling
+    link (a drive that is not mounted) reports ENOENT and counts as gone; the
+    next walk reads the file again once the target is back.
+    """
+    try:
+        st = os.stat(abs_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return not stat.S_ISREG(st.st_mode)
+
+
+def prune_gone_file_rows(
+    conn: sqlite3.Connection, project_root: Path, paths: Iterable[str]
+) -> int:
+    """Delete the ``scry__file`` rows among *paths* whose file is gone.
+
+    Commits in batches so a large backlog never holds the write lock for
+    long.  The DELETE trigger removes the full-text entries.  Docs are not
+    touched.  Returns the number of rows removed.
+    """
+    root_s = str(project_root)
+    if not os.path.isdir(root_s):
+        return 0
+    gone = [(p,) for p in paths if _file_is_gone(os.path.join(root_s, p))]
+    for n, start in enumerate(range(0, len(gone), _PRUNE_BATCH), start=1):
+        conn.executemany(
+            "DELETE FROM scry__file WHERE path = ?", gone[start:start + _PRUNE_BATCH]
+        )
+        conn.commit()
+        if n % _CHECKPOINT_EVERY_BATCHES == 0:
+            _passive_checkpoint(conn)
+    return len(gone)
+
+
 def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
     """Soft-delete docs; hard-delete anchors/binds/file-rows for a removed subtree."""
     now = _now()
@@ -1051,6 +1211,7 @@ def handle_subtree_deletion(conn: sqlite3.Connection, prefix: str) -> None:
 
 # Batch commits between WAL checkpoints during a surface walk (20 * 50 files).
 _CHECKPOINT_EVERY_BATCHES = 20
+_PRUNE_BATCH = 200
 
 
 def _passive_checkpoint(conn: sqlite3.Connection) -> None:
@@ -1216,6 +1377,7 @@ def surface(
     _rebuild_ok = False
     try:
         visited_paths: set[str] = set()
+        unlisted: list[str] = []
         counts = {"files_scanned": 0, "markers_indexed": 0, "files_skipped": 0}
 
         # Load scan_exclude_dirs from config to prune external project trees
@@ -1252,6 +1414,7 @@ def surface(
                 # scan_project_dirs trees are walked child-by-child below.
                 exclude_dirs=_walk_exclude_dirs | _proj_dirs,
                 exclude_names=_scan_names,
+                unlisted=unlisted,
             )
             if _proj_dirs:
                 # Each child of a scan_project_dirs entry is its own project
@@ -1261,7 +1424,9 @@ def surface(
                 files_iter = itertools.chain(
                     files_iter,
                     *(
-                        _walk_project(root / c, exclude_names=_scan_names)
+                        _walk_project(
+                            root / c, exclude_names=_scan_names, unlisted=unlisted
+                        )
                         for c in project_child_roots(root, _proj_dirs)
                     ),
                 )
@@ -1284,6 +1449,7 @@ def surface(
             files_iter = _walk_project(
                 abs_scope,
                 exclude_dirs=None if _scope_in_excluded else _walk_exclude_dirs,
+                unlisted=unlisted,
             )
 
         # Load mtime cache from _wconn so Option A mtime-skip is preserved
@@ -1472,29 +1638,32 @@ def surface(
                 _wconn.execute("DELETE FROM scry__doc WHERE id = ?", (r["id"],))
                 deleted.append({"table": "scry__doc", "id": r["id"]})
 
-        # Prune orphaned file-body rows whose source file is gone from disk.
-        # Gated on force, mirroring doc hard-deletion. Done independently of the
-        # doc layer so it also fixes marker-off mode, where there are no docs to
-        # reconcile. The content-backed scry__file_fts is pruned automatically by
-        # the DELETE trigger.
-        body_pruned = 0
+        # Prune file rows whose source file is gone (every walk, as the
+        # watcher's delete does).  A forced walk also drops rows for files it
+        # did not visit (now ignored or excluded), except under a directory it
+        # could not list.  Docs are only hard-deleted under force, above; rows
+        # are pruned independently so marker-off mode is covered too.
+        if path is None:
+            body_rows = _wconn.execute("SELECT path FROM scry__file").fetchall()
+        elif scope_is_file:
+            body_rows = _wconn.execute(
+                "SELECT path FROM scry__file WHERE path = ?", (path,)
+            ).fetchall()
+        else:
+            body_rows = _wconn.execute(
+                "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
+                (path, path + "/%"),
+            ).fetchall()
+        unvisited = [r["path"] for r in body_rows if r["path"] not in visited_paths]
+        body_pruned = prune_gone_file_rows(_wconn, root, unvisited)
         if force:
-            if path is None:
-                body_rows = _wconn.execute("SELECT path FROM scry__file").fetchall()
-            elif scope_is_file:
-                body_rows = _wconn.execute(
-                    "SELECT path FROM scry__file WHERE path = ?", (path,)
-                ).fetchall()
-            else:
-                body_rows = _wconn.execute(
-                    "SELECT path FROM scry__file WHERE path = ? OR path LIKE ?",
-                    (path, path + "/%"),
-                ).fetchall()
-
-            for r in body_rows:
-                if r["path"] not in visited_paths:
-                    _wconn.execute("DELETE FROM scry__file WHERE path = ?", (r["path"],))
-                    body_pruned += 1
+            blind = tuple(d.rstrip(os.sep) + os.sep for d in unlisted)
+            for p in unvisited:
+                if blind and str(root / p).startswith(blind):
+                    continue
+                body_pruned += _wconn.execute(
+                    "DELETE FROM scry__file WHERE path = ?", (p,)
+                ).rowcount
 
         # Body scope cleanup: on a full surface walk, prune scry__file rows
         # that are now out of scope (body_mode changed or scope narrowed).
@@ -1528,6 +1697,10 @@ def surface(
                     if not _should_index_body(abs_p, p, "", body_cfg):
                         _wconn.execute("DELETE FROM scry__file WHERE path = ?", (p,))
                         body_scope_pruned += 1
+
+        # Heal indexes written before secret/ignored files were kept out.
+        if path is None:
+            body_scope_pruned += sum(purge_forbidden_bodies(_wconn, root))
 
         _wconn.commit()
 
