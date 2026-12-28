@@ -25,7 +25,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Iterable
 
 from scry.config import (
     EXCLUDED_DIRS,
@@ -37,7 +37,9 @@ from scry.config import (
     get_scan_project_dirs,
     project_child_roots,
     get_watch_exclude_filenames,
+    get_watch_track_tree_dirs,
 )
+from scry.service.ignore import IgnoreRules
 
 _BATCH_SIZE = 50
 
@@ -63,31 +65,6 @@ def _row_paths(conn: sqlite3.Connection) -> list[str]:
         return []
 
 
-def _ignored(fp: Path, root: Path, spec_cache: dict[Path, tuple[Any, Any]]) -> bool:
-    """True if *fp* matches a .gitignore/.scryignore in any ancestor dir.
-
-    Called only for files whose mtime changed, so the per-call cost does not
-    matter; ancestor specs are memoised for the duration of one sweep.
-    """
-    from scry.service.surface import _load_gitignore_spec, _load_scryignore_spec
-
-    d = fp.parent
-    while True:
-        if d not in spec_cache:
-            spec_cache[d] = (_load_gitignore_spec(d), _load_scryignore_spec(d))
-        for spec in spec_cache[d]:
-            if spec is None:
-                continue
-            try:
-                if spec.match_file(str(fp.relative_to(d))):
-                    return True
-            except ValueError:
-                pass
-        if d == root or d.parent == d:
-            return False
-        d = d.parent
-
-
 def sweep(
     conn: sqlite3.Connection,
     project_root: Path,
@@ -107,6 +84,7 @@ def sweep(
     project_dirs = get_scan_project_dirs(root)
     child_roots = project_child_roots(root, project_dirs) if project_dirs else []
     excl_names = get_watch_exclude_filenames(root)
+    track_trees = get_watch_track_tree_dirs(root)
     cache = _load_cache(conn)
     row_paths = _row_paths(conn)
 
@@ -114,7 +92,6 @@ def sweep(
 
     root_s = str(root)
     visited: set[str] = set()
-    spec_cache: dict[Path, tuple[Any, Any]] = {}
     checked = changed = pending = 0
     swept_prefixes: list[str] = []
 
@@ -144,7 +121,8 @@ def sweep(
             continue
         if not os.path.isdir(os.path.join(root_s, top)):
             continue
-        floor = root / top if top in child_set else root
+        floor = top + "/" if top in child_set else ""
+        rules = IgnoreRules(root / floor, () if floor else track_trees)
         swept_prefixes.append(top)
         stack = [top]
         while stack:
@@ -185,7 +163,7 @@ def sweep(
                     if cache.get(rel) == mtime:
                         continue
                     fp = root / rel
-                    if _ignored(fp, floor, spec_cache):
+                    if rules.ignored(rel[len(floor):]):
                         continue
                     try:
                         reindex_file(

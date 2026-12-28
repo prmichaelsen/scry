@@ -17,9 +17,9 @@
 from __future__ import annotations
 
 import sqlite3
-from functools import lru_cache
 from pathlib import Path
-from typing import Any
+
+from scry.service.ignore import IgnoreRules
 
 _SECRET_DIRS = frozenset({"secrets", ".secrets"})
 _ENV_PREFIXES = (".env", ".dev.vars")
@@ -37,47 +37,54 @@ def is_secret_path(rel_path: str) -> bool:
     return any(name == p or name.startswith(p + ".") for p in _ENV_PREFIXES)
 
 
-@lru_cache(maxsize=4096)
-def _parse_spec(path: str, mtime_ns: int, size: int) -> "Any | None":
-    try:
-        import pathspec
+class _ProjectIgnore:
+    """The scan's ignore decision for any indexed path of one project.
 
-        lines = Path(path).read_text(errors="replace").splitlines()
-        return pathspec.PathSpec.from_lines("gitwildmatch", lines)
-    except Exception:
-        return None
+    Paths are the apparent ones stored in the index.  As in the walk, each
+    child of a ``scan_project_dirs`` entry is its own ignore root, each
+    ``watch_track_tree_dirs`` tree answers only to ignore files inside it, and
+    a linked directory follows the ignore files of its target.  Decisions are
+    remembered: use one instance per pass.
+    """
 
+    def __init__(self, project_root: Path, project_dirs: "frozenset[str]") -> None:
+        from scry.config import get_watch_track_tree_dirs
 
-def _spec(path: Path) -> "Any | None":
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return _parse_spec(str(path), st.st_mtime_ns, st.st_size)
+        self._root = project_root
+        self._project_dirs = project_dirs
+        self._opt_in = get_watch_track_tree_dirs(project_root)
+        self._rules: dict[Path, IgnoreRules] = {}
+        # apparent dir -> (walk root, ignore root, real dir)
+        self._dirs: dict[str, tuple[Path, Path, Path]] = {}
+
+    def _dir(self, rel: str) -> "tuple[Path, Path, Path]":
+        known = self._dirs.get(rel)
+        if known is None:
+            parent = rel.rpartition("/")[0]
+            real = (self._root / rel).resolve()
+            if not rel or parent in self._project_dirs:
+                known = (real, real, real)
+            else:
+                walk_root, base, _ = self._dir(parent)
+                if not real.is_relative_to(base):
+                    base = walk_root if real.is_relative_to(walk_root) else real
+                known = (walk_root, base, real)
+            self._dirs[rel] = known
+        return known
+
+    def ignored(self, rel_path: str) -> bool:
+        parent, _, name = rel_path.replace("\\", "/").rpartition("/")
+        _, base, real = self._dir(parent)
+        rules = self._rules.get(base)
+        if rules is None:
+            opt_in = self._opt_in if base == self._dir("")[0] else ()
+            rules = self._rules[base] = IgnoreRules(base, opt_in)
+        return rules.ignored((real / name).relative_to(base).as_posix())
 
 
 def is_ignored(rel_path: str, project_root: Path, project_dirs: "frozenset[str]") -> bool:
-    """True if a .gitignore/.scryignore that governs the file matches it.
-
-    Rules are read from the file's directory upwards.  The climb stops at
-    the project root, at a symlinked directory, or at a child of a
-    ``scan_project_dirs`` entry: a linked project follows its own ignore
-    files, not the parent's (the parent usually ignores the whole
-    ``agent/projects/`` folder).
-    """
-    parts = rel_path.replace("\\", "/").split("/")
-    for depth in range(len(parts) - 1, -1, -1):
-        d = project_root.joinpath(*parts[:depth])
-        rel = "/".join(parts[depth:])
-        for name in (".gitignore", ".scryignore"):
-            spec = _spec(d / name)
-            if spec is not None and spec.match_file(rel):
-                return True
-        if depth == 0:
-            break
-        if "/".join(parts[: depth - 1]) in project_dirs or d.is_symlink():
-            break
-    return False
+    """True if the scan would skip the file because of an ignore file."""
+    return _ProjectIgnore(project_root, project_dirs).ignored(rel_path)
 
 
 def is_body_forbidden(
@@ -117,11 +124,12 @@ def purge_forbidden_bodies(
         r[0]
         for r in conn.execute("SELECT path FROM scry__file WHERE body != ''").fetchall()
     ]
+    rules = _ProjectIgnore(project_root, project_dirs)
     secret = ignored = 0
     for p in paths:
         if is_secret_path(p):
             secret += blank_body(conn, p)
-        elif is_ignored(p, project_root, project_dirs):
+        elif rules.ignored(p):
             ignored += blank_body(conn, p)
     return secret, ignored
 
