@@ -368,6 +368,38 @@ def _cmd_links_fix(args: argparse.Namespace) -> int:
     return 0 if total >= 0 else 1
 
 
+def _cmd_purge_bodies(args: argparse.Namespace) -> int:
+    """Blank stored text of secret and ignored files; print counts only."""
+    import sqlite3
+
+    from scry.config import get_db_path, get_project_root
+    from scry.service.body_guard import erase_free_space, purge_forbidden_bodies
+
+    root = get_project_root(Path(args.path).resolve())
+    db = get_db_path(root)
+    if not db.is_file():
+        print(f"scry purge-bodies: no index at {db}", file=sys.stderr)
+        return 1
+    conn = sqlite3.connect(db, timeout=120)
+    try:
+        conn.execute("PRAGMA secure_delete = ON")
+        secret, ignored = purge_forbidden_bodies(conn, root)
+        conn.commit()
+        print(f"blanked: {secret} secret file(s), {ignored} ignored file(s)")
+        if args.no_vacuum:
+            return 0
+        if not erase_free_space(conn):
+            print(
+                "scry purge-bodies: WAL still in use; stop the daemon and run again",
+                file=sys.stderr,
+            )
+            return 1
+        print("rebuilt the text index, vacuumed, truncated the WAL")
+    finally:
+        conn.close()
+    return 0
+
+
 def _cmd_version() -> int:
     print(__version__)
     return 0
@@ -437,6 +469,16 @@ def main(argv: list[str] | None = None) -> int:
             "Runs PRAGMA integrity_check first and exits with an error if the main "
             "tables are corrupt — use `scry surface --rebuild` in that case."
         ),
+    )
+
+    p_purge = sub.add_parser(
+        "purge-bodies",
+        help="Remove stored text of secret and gitignored/scryignored files.",
+    )
+    p_purge.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
+    p_purge.add_argument(
+        "--no-vacuum", action="store_true",
+        help="Only blank the rows; deleted text stays in the database file.",
     )
 
     sub.add_parser("serve", help="Run the MCP server (default if no subcommand given).")
@@ -513,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
             p_repair.print_help()
             return 2
         return _cmd_repair(args)
+    if args.command == "purge-bodies":
+        return _cmd_purge_bodies(args)
     if args.command == "version":
         return _cmd_version()
     if args.command == "links":

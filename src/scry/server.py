@@ -15,6 +15,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from scry.config import BodyMode, MarkerMode, get_body_config, get_db_path, get_marker_mode, get_project_root
+from scry.service.query import SCRY_SQL_INTERFACE
 from scry.tools import register_tools
 
 
@@ -118,6 +119,8 @@ SQLite cache (project.db). Query via scry_sql (read-only SQL). All
 marker IDs MUST be minted via scry_mint before writing — never invent
 IDs. The mint response contains per-field instructions — follow them
 exactly. The file watcher keeps the DB in sync with disk automatically.
+
+{SCRY_SQL_INTERFACE}
 
 Schema note: scry__doc has NO "tags" column and NO "seeded_questions"
 column. Tags live in scry__doc_tag (join table: doc_id, tag). Seeded

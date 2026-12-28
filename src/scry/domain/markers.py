@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+from datetime import date, time
 from typing import Any
 
 import yaml
@@ -163,7 +164,11 @@ def _coerce_extras(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         # Keys are stringified to be safe; values pass through (already scalar
         # per parser contract — non-scalars would have failed at parse time).
-        return {str(k): v for k, v in value.items()}
+        # An unquoted YAML date is a scalar but not JSON; store it as ISO text.
+        return {
+            str(k): v.isoformat() if isinstance(v, (date, time)) else v
+            for k, v in value.items()
+        }
     return {}
 
 
@@ -253,9 +258,26 @@ def parse_markers(content: str, file: str = "") -> ParseResult:
 # ---------------------------------------------------------------------------
 
 _OPEN_RE = re.compile(r"@scry\.(entry|anchor)(?!\.end)\b")
-_CLOSE_RE = re.compile(r"@scry\.(entry|anchor)\.end\b")
 _BIND_OPEN_RE = re.compile(r"@scry\.bind\b(?!\.end)")
-_BIND_END_RE = re.compile(r"@scry\.bind\.end\b")
+
+# scry-spec v1.3.3 FR1 "Closing Sentinel Line": a line closes a block only if,
+# after removing leading whitespace, one host comment-open prefix and one host
+# comment-close suffix, the text is exactly ``@scry.<T>.end``.  Text after the
+# sentinel, or the sentinel inside a prose line, does not close.
+# Longest alternatives first so ``;;`` wins over ``;`` and ``/*`` over ``*``.
+_HOST_OPEN_PREFIX = r"(?:<!--|/\*|\*|//|#|--|;;|;|\{-|\(\*|<\#)"
+_HOST_CLOSE_SUFFIX = r"(?:-->|\*/|-\}|\*\)|\#>)"
+_CLOSE_LINE_RE = re.compile(
+    r"^[ \t]*(?:" + _HOST_OPEN_PREFIX + r"[ \t]*)?"
+    r"@scry\.(entry|anchor|bind)\.end"
+    r"(?:[ \t]*" + _HOST_CLOSE_SUFFIX + r")?[ \t]*$"
+)
+
+
+def _closing_sentinel_kind(line_text: str) -> str | None:
+    """Return the marker type a closing sentinel line closes, else None."""
+    m = _CLOSE_LINE_RE.match(line_text.rstrip("\r\n"))
+    return m.group(1) if m else None
 
 
 def _line_spans(content: str) -> list[tuple[int, int, str]]:
@@ -286,8 +308,7 @@ def _find_blocks(lines: list[tuple[int, int, str]]) -> list[dict]:
         j = i + 1
         close_idx = None
         while j < len(lines):
-            cm = _CLOSE_RE.search(lines[j][2])
-            if cm and cm.group(1) == kind:
+            if _closing_sentinel_kind(lines[j][2]) == kind:
                 close_idx = j
                 break
             j += 1
@@ -327,7 +348,7 @@ def _find_bind_spans_for_scrub(
         is_block = False
         while j < len(lines):
             next_start, _next_end, next_text = lines[j]
-            if _BIND_END_RE.search(next_text):
+            if _closing_sentinel_kind(next_text) == "bind":
                 is_block = True
                 break
             if _BIND_OPEN_RE.search(next_text) and not _inside_any_span(next_start, block_spans):

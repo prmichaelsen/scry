@@ -8,9 +8,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- The scan, the periodic sweep and the watcher now share one
-  `.gitignore`/`.scryignore` matcher (`scry.service.ignore`) that follows git's
-  rules. Before, they could disagree, so a file could be indexed once and then
+- The scan, the periodic sweep, the watcher and the stored-body check now
+  share one `.gitignore`/`.scryignore` matcher (`scry.service.ignore`) that
+  follows git's rules. Before, they could disagree, so a file could be indexed once and then
   never updated. What the scan indexes changes in these cases: a file under an
   ignored directory can no longer be re-included (`foo/` + `!foo/keep.md`; use
   `foo/*` + `!foo/keep.md`), whitelist files (`*`, `!*/`, `!*.md`) now work in
@@ -32,6 +32,63 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per path. The thread is replaced if it fails to start or dies, and shutdown
   waits at most 2 s for it.
 - A new ignored directory no longer takes inotify watches.
+
+## [0.52.14] - 2026-12-26
+
+### Fixed
+
+- A copy of a marker could take its id from the owning file, because the
+  file indexed last won. A saved system prompt, which holds the entry blocks
+  of every file it included, took ids this way. A file's header marker (its
+  first entry block, opening in the first 40 lines) now keeps the id against
+  any claim from further down another file. The duplicate is still recorded
+  as a `duplicate_id` warning, and a losing copy no longer removes the
+  owner's anchors or binds. Two files that both hold an id as their header,
+  or both hold it further down, behave as before: the file indexed last wins,
+  so a move by copy and delete still follows the new file.
+
+## [0.52.13] - 2026-12-25
+
+### Security
+
+- The watcher stored the text of gitignored files, secret files among them,
+  in `scry__file.body`, readable with `scry_sql` and `scry_grep`. No body is
+  now stored for anything under a `secrets/` or `.secrets/` directory, for
+  `.env` and `.dev.vars` files, or for files matched by `.gitignore` or
+  `.scryignore`, whichever path indexes them. A full `surface` blanks such
+  rows. New `scry purge-bodies [path]` blanks them and rewrites the database
+  file so the deleted text is gone.
+
+### Fixed
+
+- A session that had not loaded `scry_sql`'s description could not learn the
+  argument's name or `scry__doc`'s columns. The server instructions now name
+  the argument (`query`) and list the columns, and a "no such column" error
+  lists them too. A guessed path column (`path`, `file_path`, `source_path`
+  and the like) is told `current_path`, and an aliased name (`d.tags`) gets
+  the hint the bare name gets.
+- A deleted file's `scry__file` row and full-text entry are removed by the
+  periodic sweep and by an unforced `surface`, not only by the watcher's
+  delete. A file behind a link whose target is gone counts as gone and is read
+  again when it returns. A file that cannot be `stat`ed because of a
+  permission or I/O error keeps its row, and a forced `surface` no longer
+  drops rows under a directory it could not list.
+- A marker with an unquoted date in `extras` aborted the whole `surface` walk
+  (`Object of type date is not JSON serializable`), the daemon's startup scan
+  included. Dates are stored as ISO text.
+- The watcher ignored `body_mode`, `[scope.body]` and `[scope.entry]`,
+  `[scope.anchor]`, `[scope.bind]`, so a file's row depended on which path
+  indexed it. The settings are now read where the row is written. A file
+  whose body is not stored keeps an mtime-only row and loses any text stored
+  earlier.
+
+- `scry_scrub`'s marker stripper closed a block on any line that contained
+  `@scry.<type>.end`, including prose that mentioned it and lines with text
+  after it. It now follows scry-spec 1.3.3 FR1: only a line that is the
+  sentinel alone, plus host comment delimiters, closes a block. Tests 35 to 37
+  are in `tests/test_closing_sentinel.py`. Parsing is still done by scry-parse,
+  whose Python release 1.3.0 closes on the loose form; two strict xfail tests
+  mark that until scry-parse is fixed.
 
 ## [0.52.12] - 2026-12-19
 

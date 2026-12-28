@@ -135,8 +135,9 @@ def test_upsert_file_excluded_extension_not_indexed(conn, project_tree):
     _write(f, '{"id":"x"}\n')
     reindex_file(conn, f, project_tree)
 
-    row = conn.execute("SELECT path FROM scry__file WHERE path = 'agent/data.jsonl'").fetchone()
-    assert row is None
+    # The row holds the mtime only, as the surface walk and the sweep write it.
+    row = conn.execute("SELECT body FROM scry__file WHERE path = 'agent/data.jsonl'").fetchone()
+    assert row["body"] == ""
 
 
 def test_file_body_dedup_no_rewrite_on_same_content(conn, project_tree):
@@ -285,9 +286,9 @@ def test_sink_clears_scry_file(conn, project_tree):
     assert conn.execute("SELECT COUNT(*) FROM scry__file").fetchone()[0] == 0
 
 
-def test_surface_force_prunes_deleted_file_body(conn, project_tree):
+def test_surface_prunes_deleted_file_body(conn, project_tree):
     """Regression: scry_grep must stop returning a file after it's deleted
-    from disk and scry_surface(force=True) is run. Body-index pruning must
+    from disk and scry_surface is run. Body-index pruning must
     work with no markers present (marker-off scenario)."""
     f = project_tree / "notes" / "ghost.md"
     _write(f, "This file mentions autopoiesis and will be deleted.\n")
@@ -296,13 +297,8 @@ def test_surface_force_prunes_deleted_file_body(conn, project_tree):
 
     f.unlink()
 
-    # Non-force rescan leaves the body row (docs get soft-flagged only).
+    # An unforced rescan evicts the orphaned body row and reports it.
     out = surface(conn, project_root=project_tree)
-    assert out["body_pruned"] == 0
-    assert any(h["path"] == "notes/ghost.md" for h in grep(conn, "autopoiesis")["hits"])
-
-    # Force rescan evicts the orphaned body row and reports it.
-    out = surface(conn, project_root=project_tree, force=True)
     assert out["body_pruned"] == 1
     assert all(h["path"] != "notes/ghost.md" for h in grep(conn, "autopoiesis")["hits"])
 
