@@ -205,10 +205,10 @@ _OVERFLOW_BACKOFF_S: float = 10.0
 _RESCAN_COOLDOWN_S: float = 30.0
 # Share of one core the periodic sweep's walk may use.  The health check fails
 # a daemon over 25 % in a sample of a few seconds.
-_SWEEP_CPU_DUTY: float = 0.20
+_SWEEP_CPU_DUTY: float = 0.15
 # Idle time required between two sweeps.  Shorter than the rescan cooldown: a
-# paced sweep runs for tens of seconds and must not make the next one skip.
-_SWEEP_GAP_S: float = 15.0
+# paced sweep runs for about 40 s and must not make the next one skip.
+_SWEEP_GAP_S: float = 10.0
 
 # An event slower than this is logged, so a late file can be explained.
 _SLOW_EVENT_S = 2.0
